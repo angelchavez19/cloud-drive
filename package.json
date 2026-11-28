@@ -1,0 +1,20 @@
+{
+  "name": "cloud-drive",
+  "version": "1.0.0",
+  "description": "A mininalist google drive built with AWS",
+  "main": "index.js",
+  "scripts": {
+    "infra:up": "docker compose up --wait -d",
+    "infra:down": "docker compose down"
+  },
+  "license": "UNLICENSE",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.23.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.23.0",
+  "type": "module"
+}
