@@ -1,3 +1,5 @@
+import { ThemeProvider } from "@/components/ui/theme-provider"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./assets/css/globals.css";
@@ -39,8 +41,18 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
-      <body className="min-h-full flex flex-col">{children}</body>
+      <body className="min-h-full flex flex-col">
+        <ThemeProvider
+            attribute="class"
+            defaultTheme="system"
+            enableSystem
+            disableTransitionOnChange
+          >
+          <TooltipProvider>{children}</TooltipProvider>
+        </ThemeProvider>
+      </body>
     </html>
   );
 }
