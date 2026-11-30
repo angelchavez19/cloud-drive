@@ -1,5 +1,6 @@
-import { LoginForm } from "@/components/login-form"
-import { ModeToggle } from "@/components/ui/mode-toggle"
+import Image from "next/image";
+import { LoginForm } from "@/components/login-form";
+import { ModeToggle } from "@/components/ui/mode-toggle";
 
 export default function LoginPage() {
   return (
@@ -7,16 +8,21 @@ export default function LoginPage() {
       <div className="flex w-full max-w-sm flex-col gap-6">
         <div className="flex items-center gap-2 self-center font-medium">
           <div className="flex size-12 items-center justify-center">
-            <img src="/favicon.svg" className="size-12" />
+            <Image
+              src="/favicon.svg"
+              width={12}
+              height={12}
+              className="size-12"
+              alt="CloudDrive logo"
+            />
           </div>
           CloudDrive
         </div>
         <LoginForm />
         <div className="flex justify-end">
-          <ModeToggle/>
+          <ModeToggle />
         </div>
       </div>
     </div>
-  )
+  );
 }
-

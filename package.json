@@ -8,6 +8,7 @@
     "build": "turbo run build",
     "format": "turbo run format",
     "lint": "turbo run lint",
+    "check": "turbo run check",
     "infra:up": "docker compose up --wait -d",
     "infra:down": "docker compose down"
   },
@@ -23,5 +24,8 @@
   "type": "module",
   "devDependencies": {
     "turbo": "^2.11.13"
+  },
+  "dependencies": {
+    "@iconify/react": "^6.0.4"
   }
 }
