@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "turbo run dev",
     "build": "turbo run build",
+    "format": "turbo run format",
+    "lint": "turbo run lint",
     "infra:up": "docker compose up --wait -d",
     "infra:down": "docker compose down"
   },
