@@ -1,8 +1,34 @@
 import Image from "next/image";
+import { redirect } from "next/navigation";
+import { Suspense } from "react";
 import { LoginForm } from "@/components/login-form";
 import { ModeToggle } from "@/components/ui/mode-toggle";
+import { getSessionUser } from "@/lib/session";
 
-export default function LoginPage() {
+async function LoginContent({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; error_description?: string }>;
+}) {
+  const user = await getSessionUser();
+  if (user) {
+    redirect("/drive");
+  }
+
+  const params = await searchParams;
+  return (
+    <LoginForm
+      error={params.error}
+      errorDescription={params.error_description}
+    />
+  );
+}
+
+export default function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string; error_description?: string }>;
+}) {
   return (
     <div className="flex min-h-svh flex-col items-center justify-center gap-6 bg-muted p-6 md:p-10">
       <div className="flex w-full max-w-sm flex-col gap-6">
@@ -18,7 +44,9 @@ export default function LoginPage() {
           </div>
           CloudDrive
         </div>
-        <LoginForm />
+        <Suspense fallback={<LoginForm />}>
+          <LoginContent searchParams={searchParams} />
+        </Suspense>
         <div className="flex justify-end">
           <ModeToggle />
         </div>
