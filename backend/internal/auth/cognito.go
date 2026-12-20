@@ -38,6 +38,10 @@ func NewCognitoClient(cfg config.Config, httpClient *http.Client) *CognitoClient
 }
 
 func (c *CognitoClient) BuildAuthorizeURL(state, nonce, codeChallenge, providerOverride string) string {
+	return c.BuildAuthorizeURLWithPrompt(state, nonce, codeChallenge, providerOverride, "")
+}
+
+func (c *CognitoClient) BuildAuthorizeURLWithPrompt(state, nonce, codeChallenge, providerOverride, prompt string) string {
 	query := url.Values{}
 	query.Set("response_type", "code")
 	query.Set("client_id", c.cfg.CognitoClientID)
@@ -55,6 +59,9 @@ func (c *CognitoClient) BuildAuthorizeURL(state, nonce, codeChallenge, providerO
 	if provider != "" {
 		// Passing identity_provider skips Cognito's Hosted UI and goes straight to the provider (e.g. Google).
 		query.Set("identity_provider", provider)
+	}
+	if prompt != "" {
+		query.Set("prompt", prompt)
 	}
 
 	return c.cfg.CognitoDomain + "/oauth2/authorize?" + query.Encode()

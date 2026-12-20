@@ -18,12 +18,24 @@ import (
 	"cloud-drive/backend/internal/config"
 )
 
+type CognitoIdentity struct {
+	UserID       string `json:"userId"`
+	ProviderName string `json:"providerName"`
+	ProviderType string `json:"providerType,omitempty"`
+	Issuer       string `json:"issuer,omitempty"`
+}
+
 type User struct {
-	Sub           string `json:"sub"`
-	Email         string `json:"email"`
-	Name          string `json:"name,omitempty"`
-	Picture       string `json:"picture,omitempty"`
-	EmailVerified bool   `json:"emailVerified"`
+	Sub           string            `json:"sub"`
+	Email         string            `json:"email"`
+	Name          string            `json:"name,omitempty"`
+	Picture       string            `json:"picture,omitempty"`
+	EmailVerified bool              `json:"emailVerified"`
+	Username      string            `json:"username,omitempty"`
+	HasPassword   bool              `json:"hasPassword"`
+	Providers     []string          `json:"providers,omitempty"`
+	Identities    []CognitoIdentity `json:"-"`
+	AuthTime      int64             `json:"-"`
 }
 
 type jwtHeader struct {
@@ -33,18 +45,21 @@ type jwtHeader struct {
 }
 
 type idTokenClaims struct {
-	Sub           string `json:"sub"`
-	Email         string `json:"email"`
-	Name          string `json:"name"`
-	GivenName     string `json:"given_name"`
-	FamilyName    string `json:"family_name"`
-	Picture       string `json:"picture"`
-	EmailVerified bool   `json:"email_verified"`
-	Aud           string `json:"aud"`
-	Iss           string `json:"iss"`
-	Exp           int64  `json:"exp"`
-	Nonce         string `json:"nonce"`
-	TokenUse      string `json:"token_use"`
+	Sub             string            `json:"sub"`
+	Email           string            `json:"email"`
+	Name            string            `json:"name"`
+	GivenName       string            `json:"given_name"`
+	FamilyName      string            `json:"family_name"`
+	Picture         string            `json:"picture"`
+	EmailVerified   bool              `json:"email_verified"`
+	CognitoUsername string            `json:"cognito:username"`
+	Identities      []CognitoIdentity `json:"identities"`
+	AuthTime        int64             `json:"auth_time"`
+	Aud             string            `json:"aud"`
+	Iss             string            `json:"iss"`
+	Exp             int64             `json:"exp"`
+	Nonce           string            `json:"nonce"`
+	TokenUse        string            `json:"token_use"`
 }
 
 type jwkKey struct {
@@ -273,11 +288,46 @@ func (v *JWKSVerifier) VerifyIDToken(ctx context.Context, rawToken, expectedNonc
 		fullName = strings.TrimSpace(strings.TrimSpace(claims.GivenName) + " " + strings.TrimSpace(claims.FamilyName))
 	}
 
-	return &User{
+	user := &User{
 		Sub:           claims.Sub,
-		Email:         claims.Email,
+		Email:         normalizeEmail(claims.Email),
 		Name:          fullName,
 		Picture:       claims.Picture,
 		EmailVerified: claims.EmailVerified,
-	}, nil
+		Username:      claims.CognitoUsername,
+		Identities:    claims.Identities,
+		AuthTime:      claims.AuthTime,
+	}
+	populateUserAuthMethodsFromToken(user)
+	return user, nil
+}
+
+func populateUserAuthMethodsFromToken(user *User) {
+	if user == nil {
+		return
+	}
+	isFederatedOnly := false
+	providerSet := make(map[string]struct{})
+	var providers []string
+
+	for _, id := range user.Identities {
+		if id.ProviderName != "" {
+			if _, seen := providerSet[id.ProviderName]; !seen {
+				providerSet[id.ProviderName] = struct{}{}
+				providers = append(providers, id.ProviderName)
+			}
+			prefix := strings.ToLower(id.ProviderName) + "_"
+			if strings.HasPrefix(strings.ToLower(user.Username), prefix) {
+				isFederatedOnly = true
+			}
+		}
+	}
+
+	// If no identities claim is present or username is not a federated-only prefix,
+	// default to native password capability (refined by Cognito ListUsers when available).
+	if len(user.Identities) == 0 || !isFederatedOnly {
+		user.HasPassword = true
+		providers = append([]string{"password"}, providers...)
+	}
+	user.Providers = providers
 }

@@ -20,8 +20,13 @@ type Config struct {
 	CognitoEndpoint       string
 	CognitoIdentityProv   string
 	CognitoOAuthScopes    string
+	CognitoOAuthPrompt    string
 	CognitoRedirectURI    string
 	CognitoLogoutURI      string
+	AWSAccessKeyID        string
+	AWSSecretAccessKey    string
+	AWSSessionToken       string
+	AutoConfirmLocal      bool
 }
 
 // LoadDotEnv loads KEY=VALUE pairs from a .env file if it exists without
@@ -88,6 +93,21 @@ func Load() Config {
 	cookieSecure := strings.EqualFold(strings.TrimSpace(os.Getenv("COOKIE_SECURE")), "true") ||
 		strings.HasPrefix(frontendURL, "https://")
 
+	cognitoEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("COGNITO_ENDPOINT")))
+
+	awsAccessKey := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
+	awsSecretKey := strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
+	awsSessionToken := strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
+
+	// LocalStack accepts dummy credentials when none are explicitly configured.
+	if cognitoEndpoint != "" && awsAccessKey == "" && awsSecretKey == "" {
+		awsAccessKey = "test"
+		awsSecretKey = "test"
+	}
+
+	autoConfirmLocal := strings.EqualFold(strings.TrimSpace(os.Getenv("AUTO_CONFIRM_LOCAL")), "true") &&
+		isLocalEndpoint(cognitoEndpoint)
+
 	return Config{
 		Port:                  port,
 		FrontendURL:           frontendURL,
@@ -99,11 +119,16 @@ func Load() Config {
 		CognitoClientSecret:   strings.TrimSpace(os.Getenv("COGNITO_CLIENT_SECRET")),
 		CognitoDomain:         cognitoDomain,
 		CognitoInternalDomain: cognitoInternal,
-		CognitoEndpoint:       stripTrailingSlash(strings.TrimSpace(os.Getenv("COGNITO_ENDPOINT"))),
+		CognitoEndpoint:       cognitoEndpoint,
 		CognitoIdentityProv:   provider,
 		CognitoOAuthScopes:    getEnvDefault("COGNITO_OAUTH_SCOPES", "openid email profile"),
+		CognitoOAuthPrompt:    strings.TrimSpace(os.Getenv("COGNITO_OAUTH_PROMPT")),
 		CognitoRedirectURI:    redirectURI,
 		CognitoLogoutURI:      logoutURI,
+		AWSAccessKeyID:        awsAccessKey,
+		AWSSecretAccessKey:    awsSecretKey,
+		AWSSessionToken:       awsSessionToken,
+		AutoConfirmLocal:      autoConfirmLocal,
 	}
 }
 
@@ -119,6 +144,31 @@ func (c Config) MissingCognitoVars() []string {
 		missing = append(missing, "COGNITO_DOMAIN")
 	}
 	return missing
+}
+
+func (c Config) MissingCognitoIDPVars() []string {
+	var missing []string
+	if c.CognitoUserPoolID == "" {
+		missing = append(missing, "COGNITO_USER_POOL_ID")
+	}
+	if c.CognitoClientID == "" {
+		missing = append(missing, "COGNITO_CLIENT_ID")
+	}
+	return missing
+}
+
+func (c Config) HasAWSAdminCredentials() bool {
+	return c.AWSAccessKeyID != "" && c.AWSSecretAccessKey != ""
+}
+
+func isLocalEndpoint(endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	lower := strings.ToLower(endpoint)
+	return strings.Contains(lower, "://localhost") ||
+		strings.Contains(lower, "://127.0.0.1") ||
+		strings.Contains(lower, "localstack")
 }
 
 func getEnvDefault(key, fallback string) string {
