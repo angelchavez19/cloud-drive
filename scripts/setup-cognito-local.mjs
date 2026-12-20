@@ -258,6 +258,7 @@ export async function setupCognitoLocal() {
     COGNITO_IDENTITY_PROVIDER: hasGoogle ? "Google" : "",
     COGNITO_REDIRECT_URI: callbackUrls[0],
     COGNITO_LOGOUT_URI: logoutUrls[0],
+    AUTO_CONFIRM_LOCAL: "true",
   });
 
   if (!existsSync(frontendEnvPath)) {
