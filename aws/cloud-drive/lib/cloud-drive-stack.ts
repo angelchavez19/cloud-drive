@@ -1,5 +1,8 @@
+import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib/core';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { Construct } from 'constructs';
 
 export interface CloudDriveStackProps extends cdk.StackProps {
@@ -31,6 +34,7 @@ export class CloudDriveStack extends cdk.Stack {
   public readonly userPool: cognito.UserPool;
   public readonly userPoolDomain: cognito.UserPoolDomain;
   public readonly userPoolClient: cognito.UserPoolClient;
+  public readonly preSignUpLambda: lambda.Function;
 
   constructor(scope: Construct, id: string, props: CloudDriveStackProps = {}) {
     super(scope, id, props);
@@ -53,6 +57,44 @@ export class CloudDriveStack extends cdk.Stack {
     const googleClientId = props.googleClientId ?? process.env.GOOGLE_CLIENT_ID;
     const googleClientSecret =
       props.googleClientSecret ?? process.env.GOOGLE_CLIENT_SECRET;
+
+    this.preSignUpLambda = new lambda.Function(
+      this,
+      'CognitoPreSignUpLinker',
+      {
+        runtime: lambda.Runtime.NODEJS_22_X,
+        handler: 'index.handler',
+        code: lambda.Code.fromAsset(
+          path.join(__dirname, '..', 'lambda', 'pre-signup'),
+        ),
+        timeout: cdk.Duration.seconds(10),
+        description:
+          'Links verified external OAuth sign-ins to existing confirmed native Cognito users and blocks unconfirmed pre-hijacking.',
+      },
+    );
+
+    // Scoped to user pools in this account/region to avoid a circular dependency
+    // between the UserPool trigger and the Lambda execution role policy.
+    this.preSignUpLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          'cognito-idp:ListUsers',
+          'cognito-idp:AdminLinkProviderForUser',
+          'cognito-idp:AdminDeleteUser',
+          'cognito-idp:AdminUpdateUserAttributes',
+        ],
+        resources: [
+          cdk.Arn.format(
+            {
+              service: 'cognito-idp',
+              resource: 'userpool',
+              resourceName: '*',
+            },
+            this,
+          ),
+        ],
+      }),
+    );
 
     this.userPool = new cognito.UserPool(this, 'CloudDriveUserPool', {
       userPoolName: 'cloud-drive-users',
@@ -85,6 +127,9 @@ export class CloudDriveStack extends cdk.Stack {
         requireSymbols: false,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      lambdaTriggers: {
+        preSignUp: this.preSignUpLambda,
+      },
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 

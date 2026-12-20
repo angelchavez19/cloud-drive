@@ -37,6 +37,42 @@ describe('CloudDriveStack Cognito Auth', () => {
     });
 
     template.resourceCountIs('AWS::Cognito::UserPoolIdentityProvider', 0);
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Runtime: 'nodejs22.x',
+      Handler: 'index.handler',
+    });
+
+    template.hasResourceProperties('AWS::Cognito::UserPool', {
+      LambdaConfig: {
+        PreSignUp: Match.anyValue(),
+      },
+    });
+  });
+
+  test('grants PreSignUp Lambda least-privilege Cognito linking permissions', () => {
+    const app = new cdk.App();
+    const stack = new CloudDriveStack(app, 'TestLambdaPermsStack', {
+      cognitoDomainPrefix: 'test-cloud-drive',
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: Match.arrayWith([
+              'cognito-idp:ListUsers',
+              'cognito-idp:AdminLinkProviderForUser',
+              'cognito-idp:AdminDeleteUser',
+              'cognito-idp:AdminUpdateUserAttributes',
+            ]),
+            Effect: 'Allow',
+          }),
+        ]),
+      },
+    });
   });
 
   test('registers Google Identity Provider when credentials are provided', () => {
