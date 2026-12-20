@@ -7,35 +7,48 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"cloud-drive/backend/internal/config"
 )
 
 const (
-	cookieIDToken      = "cd_id_token"
-	cookieAccessToken  = "cd_access_token"
-	cookieRefreshToken = "cd_refresh_token"
-	cookieOAuthState   = "cd_oauth_state"
-	cookieOAuthVerif   = "cd_oauth_verifier"
-	cookieOAuthNonce   = "cd_oauth_nonce"
+	cookieIDToken          = "cd_id_token"
+	cookieAccessToken      = "cd_access_token"
+	cookieRefreshToken     = "cd_refresh_token"
+	cookieOAuthState       = "cd_oauth_state"
+	cookieOAuthVerif       = "cd_oauth_verifier"
+	cookieOAuthNonce       = "cd_oauth_nonce"
+	cookieOAuthIntent      = "cd_oauth_intent"
+	cookieOAuthProvider    = "cd_oauth_provider"
+	cookieOAuthLinkRetry   = "cd_oauth_link_retry"
+	cookieSetPasswordToken = "cd_set_password_token"
+
+	intentSetPassword = "set_password"
 
 	oauthTransientMaxAge = 60 * 10           // 10 minutes
+	oauthRetryMaxAge     = 60 * 2            // 2 minutes
+	setPasswordMaxAge    = 60 * 5            // 5 minutes
 	refreshTokenMaxAge   = 60 * 60 * 24 * 30 // 30 days
 )
 
 type userContextKey struct{}
 
 type Handler struct {
-	cfg      config.Config
-	cognito  *CognitoClient
-	verifier *JWKSVerifier
+	cfg         config.Config
+	cognito     *CognitoClient
+	verifier    *JWKSVerifier
+	setupStore  *PasswordSetupStore
+	rateLimiter *RateLimiter
 }
 
 func NewHandler(cfg config.Config, cognito *CognitoClient, verifier *JWKSVerifier) *Handler {
 	return &Handler{
-		cfg:      cfg,
-		cognito:  cognito,
-		verifier: verifier,
+		cfg:         cfg,
+		cognito:     cognito,
+		verifier:    verifier,
+		setupStore:  NewPasswordSetupStore(),
+		rateLimiter: NewRateLimiter(20, time.Minute),
 	}
 }
 
@@ -46,6 +59,14 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/logout", h.HandleLogout)
 	mux.HandleFunc("GET /auth/me", h.HandleMe)
 	mux.HandleFunc("POST /auth/refresh", h.HandleRefresh)
+
+	// Email & password + OAuth-first password setup routes
+	mux.HandleFunc("POST /auth/login/password", h.HandlePasswordLogin)
+	mux.HandleFunc("POST /auth/register", h.HandleRegister)
+	mux.HandleFunc("POST /auth/confirm", h.HandleConfirmSignUp)
+	mux.HandleFunc("POST /auth/confirm/resend", h.HandleResendConfirmation)
+	mux.HandleFunc("GET /auth/password/setup/status", h.HandlePasswordSetupStatus)
+	mux.HandleFunc("POST /auth/password/setup", h.HandlePasswordSetup)
 }
 
 func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
@@ -72,12 +93,32 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	intent := strings.TrimSpace(r.URL.Query().Get("intent"))
+	if intent != "" && intent != intentSetPassword {
+		intent = ""
+	}
+	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
+
 	h.setCookie(w, cookieOAuthState, state, oauthTransientMaxAge)
 	h.setCookie(w, cookieOAuthVerif, verifier, oauthTransientMaxAge)
 	h.setCookie(w, cookieOAuthNonce, nonce, oauthTransientMaxAge)
+	if intent != "" {
+		h.setCookie(w, cookieOAuthIntent, intent, oauthTransientMaxAge)
+	} else {
+		h.deleteCookie(w, cookieOAuthIntent)
+	}
+	if provider != "" {
+		h.setCookie(w, cookieOAuthProvider, provider, oauthTransientMaxAge)
+	} else {
+		h.deleteCookie(w, cookieOAuthProvider)
+	}
 
-	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
-	authorizeURL := h.cognito.BuildAuthorizeURL(state, nonce, challenge, provider)
+	prompt := ""
+	if intent == intentSetPassword && h.cfg.CognitoOAuthPrompt != "" {
+		prompt = h.cfg.CognitoOAuthPrompt
+	}
+
+	authorizeURL := h.cognito.BuildAuthorizeURLWithPrompt(state, nonce, challenge, provider, prompt)
 	http.Redirect(w, r, authorizeURL, http.StatusFound)
 }
 
@@ -88,9 +129,25 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	query := r.URL.Query()
+	intent := readCookieValue(r, cookieOAuthIntent)
+	savedProvider := readCookieValue(r, cookieOAuthProvider)
+
 	if oauthErr := query.Get("error"); oauthErr != "" {
+		errDesc := query.Get("error_description")
+		// Cognito's first-time PreSignUp_ExternalProvider account linking can return
+		// "Already found an entry for username" even though the provider link succeeded.
+		// Automatically retry OAuth login once so the user lands in their linked account seamlessly.
+		if isFirstLinkRaceError(oauthErr, errDesc) && readCookieValue(r, cookieOAuthLinkRetry) != "1" {
+			h.clearTransientCookies(w)
+			h.setCookie(w, cookieOAuthLinkRetry, "1", oauthRetryMaxAge)
+			retryURL := h.buildLocalLoginRetryURL(intent, savedProvider)
+			http.Redirect(w, r, retryURL, http.StatusFound)
+			return
+		}
+
 		h.clearTransientCookies(w)
-		h.redirectFrontendError(w, r, oauthErr, query.Get("error_description"))
+		h.deleteCookie(w, cookieOAuthLinkRetry)
+		h.redirectFrontendError(w, r, oauthErr, errDesc)
 		return
 	}
 
@@ -103,12 +160,14 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	if code == "" || returnedState == "" || expectedState == "" || codeVerifier == "" {
 		h.clearTransientCookies(w)
+		h.deleteCookie(w, cookieOAuthLinkRetry)
 		h.redirectFrontendError(w, r, "invalid_callback", "Missing OAuth2 callback parameters or expired login session.")
 		return
 	}
 
 	if !safeEqual(returnedState, expectedState) {
 		h.clearTransientCookies(w)
+		h.deleteCookie(w, cookieOAuthLinkRetry)
 		h.redirectFrontendError(w, r, "invalid_state", "OAuth2 state verification failed.")
 		return
 	}
@@ -117,23 +176,68 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("OAuth2 token exchange failed: %v", err)
 		h.clearTransientCookies(w)
+		h.deleteCookie(w, cookieOAuthLinkRetry)
 		h.redirectFrontendError(w, r, "auth_failed", "Could not exchange Cognito authorization code for tokens.")
 		return
 	}
 
-	if _, err := h.verifier.VerifyIDToken(r.Context(), tokens.IDToken, expectedNonce); err != nil {
+	user, err := h.verifier.VerifyIDToken(r.Context(), tokens.IDToken, expectedNonce)
+	if err != nil {
 		log.Printf("ID token verification failed: %v", err)
 		h.clearTransientCookies(w)
+		h.deleteCookie(w, cookieOAuthLinkRetry)
 		h.redirectFrontendError(w, r, "auth_failed", "Cognito ID token verification failed.")
 		return
 	}
 
 	h.clearTransientCookies(w)
+	h.deleteCookie(w, cookieOAuthLinkRetry)
+
+	// Reconcile verified OAuth logins against existing native accounts (pre-hijacking defense +
+	// automatic linking for email/password users when running without PreSignUp Lambda, e.g. LocalStack).
+	hasConfirmedNative := h.reconcileOAuthCallbackUser(r.Context(), user)
+
 	h.setSessionCookies(w, tokens)
+
+	if intent == intentSetPassword {
+		if hasConfirmedNative {
+			h.clearPasswordSetupCookie(w, r)
+			http.Redirect(w, r, h.cfg.FrontendURL+"/drive?notice=password_already_set", http.StatusFound)
+			return
+		}
+		if !user.EmailVerified || user.Email == "" {
+			h.clearPasswordSetupCookie(w, r)
+			h.redirectFrontendError(w, r, "email_not_verified", "Your OAuth provider must verify your email address before you can create a password.")
+			return
+		}
+
+		providerName, providerUserID := extractOAuthProviderIdentity(user)
+		setupToken, _, err := h.setupStore.Issue(PasswordSetupChallenge{
+			Sub:            user.Sub,
+			Email:          user.Email,
+			Name:           user.Name,
+			Picture:        user.Picture,
+			OAuthUsername:  user.Username,
+			ProviderName:   providerName,
+			ProviderUserID: providerUserID,
+		})
+		if err != nil {
+			log.Printf("Failed to issue password setup challenge: %v", err)
+			h.redirectFrontendError(w, r, "auth_failed", "Could not initialize secure password setup session.")
+			return
+		}
+
+		h.setCookie(w, cookieSetPasswordToken, setupToken, setPasswordMaxAge)
+		http.Redirect(w, r, h.cfg.FrontendURL+"/set-password", http.StatusFound)
+		return
+	}
+
+	h.clearPasswordSetupCookie(w, r)
 	http.Redirect(w, r, h.cfg.FrontendURL+"/drive", http.StatusFound)
 }
 
 func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	h.clearPasswordSetupCookie(w, r)
 	h.clearSessionCookies(w)
 
 	if len(h.cfg.MissingCognitoVars()) == 0 {
@@ -153,6 +257,7 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.enrichUserAuthMethods(r.Context(), user)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"user":          user,
@@ -193,6 +298,7 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.enrichUserAuthMethods(r.Context(), user)
 	h.setSessionCookies(w, tokens)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
@@ -221,7 +327,7 @@ func UserFromContext(ctx context.Context) (*User, bool) {
 }
 
 func (h *Handler) authenticateRequest(r *http.Request) (*User, bool) {
-	if len(h.cfg.MissingCognitoVars()) > 0 {
+	if len(h.cfg.MissingCognitoIDPVars()) > 0 {
 		return nil, false
 	}
 
@@ -259,12 +365,23 @@ func (h *Handler) clearSessionCookies(w http.ResponseWriter) {
 	h.deleteCookie(w, cookieAccessToken)
 	h.deleteCookie(w, cookieRefreshToken)
 	h.clearTransientCookies(w)
+	h.deleteCookie(w, cookieOAuthLinkRetry)
+	h.deleteCookie(w, cookieSetPasswordToken)
 }
 
 func (h *Handler) clearTransientCookies(w http.ResponseWriter) {
 	h.deleteCookie(w, cookieOAuthState)
 	h.deleteCookie(w, cookieOAuthVerif)
 	h.deleteCookie(w, cookieOAuthNonce)
+	h.deleteCookie(w, cookieOAuthIntent)
+	h.deleteCookie(w, cookieOAuthProvider)
+}
+
+func (h *Handler) clearPasswordSetupCookie(w http.ResponseWriter, r *http.Request) {
+	if token := readCookieValue(r, cookieSetPasswordToken); token != "" {
+		h.setupStore.Revoke(token)
+	}
+	h.deleteCookie(w, cookieSetPasswordToken)
 }
 
 func (h *Handler) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
@@ -304,6 +421,29 @@ func (h *Handler) redirectFrontendError(w http.ResponseWriter, r *http.Request, 
 	}
 	target.RawQuery = q.Encode()
 	http.Redirect(w, r, target.String(), http.StatusFound)
+}
+
+func (h *Handler) buildLocalLoginRetryURL(intent, provider string) string {
+	q := url.Values{}
+	if intent != "" {
+		q.Set("intent", intent)
+	}
+	if provider != "" {
+		q.Set("provider", provider)
+	}
+	path := "/auth/login"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	return path
+}
+
+func isFirstLinkRaceError(oauthErr, errDesc string) bool {
+	if !strings.EqualFold(oauthErr, "invalid_request") && !strings.EqualFold(oauthErr, "server_error") {
+		return false
+	}
+	lower := strings.ToLower(errDesc)
+	return strings.Contains(lower, "already found an entry") || strings.Contains(lower, "already linked")
 }
 
 func readCookieValue(r *http.Request, name string) string {
