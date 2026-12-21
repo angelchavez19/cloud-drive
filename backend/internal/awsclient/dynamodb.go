@@ -206,6 +206,43 @@ func (c *DynamoDBClient) DeleteItem(ctx context.Context, key map[string]AttrValu
 	return c.call(ctx, "DeleteItem", payload, nil)
 }
 
+type DeleteItemInput struct {
+	Key                       map[string]AttrValue
+	ConditionExpression       string
+	ExpressionAttributeNames  map[string]string
+	ExpressionAttributeValues map[string]AttrValue
+	ReturnValues              string
+}
+
+// DeleteItemConditional executes a conditional DeleteItem and optionally returns
+// the deleted attributes (when ReturnValues is set to "ALL_OLD").
+func (c *DynamoDBClient) DeleteItemConditional(ctx context.Context, in DeleteItemInput) (map[string]AttrValue, error) {
+	payload := map[string]any{
+		"TableName": c.cfg.TableName,
+		"Key":       in.Key,
+	}
+	if in.ConditionExpression != "" {
+		payload["ConditionExpression"] = in.ConditionExpression
+	}
+	if len(in.ExpressionAttributeNames) > 0 {
+		payload["ExpressionAttributeNames"] = in.ExpressionAttributeNames
+	}
+	if len(in.ExpressionAttributeValues) > 0 {
+		payload["ExpressionAttributeValues"] = in.ExpressionAttributeValues
+	}
+	if in.ReturnValues != "" {
+		payload["ReturnValues"] = in.ReturnValues
+	}
+
+	var resp struct {
+		Attributes map[string]AttrValue `json:"Attributes"`
+	}
+	if err := c.call(ctx, "DeleteItem", payload, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Attributes, nil
+}
+
 type QueryInput struct {
 	IndexName                 string
 	KeyConditionExpression    string
