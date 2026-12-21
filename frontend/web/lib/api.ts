@@ -85,15 +85,56 @@ export function getLogoutUrl(): string {
   return `${getPublicApiUrl()}/auth/logout`;
 }
 
-async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${getPublicApiUrl()}${path}`, {
+let refreshPromise: Promise<boolean> | null = null;
+
+export async function refreshSession(): Promise<boolean> {
+  if (!refreshPromise) {
+    refreshPromise = fetch(`${getPublicApiUrl()}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+    })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
+}
+
+export async function fetchWithAuthRefresh(
+  input: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const first = await fetch(input, init);
+  if (first.status !== 401) {
+    return first;
+  }
+  const refreshed = await refreshSession();
+  if (!refreshed) {
+    return first;
+  }
+  return fetch(input, init);
+}
+
+async function apiRequest<T>(
+  path: string,
+  init?: RequestInit,
+  options?: { autoRefresh?: boolean },
+): Promise<T> {
+  const url = `${getPublicApiUrl()}${path}`;
+  const reqInit: RequestInit = {
     ...init,
     credentials: "include",
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
-  });
+  };
+
+  const response = options?.autoRefresh
+    ? await fetchWithAuthRefresh(url, reqInit)
+    : await fetch(url, reqInit);
 
   const data = (await response.json().catch(() => ({}))) as Record<
     string,
@@ -186,5 +227,45 @@ export function completePasswordSetup(
       method: "POST",
       body: JSON.stringify({ password }),
     },
+  );
+}
+
+export function requestPasswordReset(
+  email: string,
+): Promise<{ sent: boolean; message: string }> {
+  return apiRequest<{ sent: boolean; message: string }>(
+    "/auth/password/forgot",
+    {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    },
+  );
+}
+
+export function confirmPasswordReset(input: {
+  email: string;
+  code: string;
+  newPassword: string;
+}): Promise<{ reset: boolean; message: string }> {
+  return apiRequest<{ reset: boolean; message: string }>(
+    "/auth/password/reset",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function changePassword(input: {
+  currentPassword: string;
+  newPassword: string;
+}): Promise<{ changed: boolean; message: string }> {
+  return apiRequest<{ changed: boolean; message: string }>(
+    "/auth/password/change",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    { autoRefresh: true },
   );
 }

@@ -2,7 +2,7 @@
 
 import { Icon } from "@iconify/react";
 import { cn } from "cn";
-import { Check, Loader2, MailCheck, ShieldCheck } from "lucide-react";
+import { Check, KeyRound, Loader2, MailCheck, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -25,11 +25,13 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   ApiError,
+  confirmPasswordReset,
   confirmSignUp,
   getGoogleLoginUrl,
   getOAuthSetPasswordUrl,
   loginWithPassword,
   registerWithPassword,
+  requestPasswordReset,
   resendConfirmationCode,
 } from "@/lib/api";
 
@@ -86,6 +88,15 @@ export function LoginForm({
   );
   const [verifyCode, setVerifyCode] = useState("");
   const [isResending, setIsResending] = useState(false);
+
+  // Forgot / reset password flow
+  const [resetStep, setResetStep] = useState<"idle" | "request" | "confirm">(
+    "idle",
+  );
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetCode, setResetCode] = useState("");
+  const [resetNewPassword, setResetNewPassword] = useState("");
+  const [resetConfirmPassword, setResetConfirmPassword] = useState("");
 
   // OAuth-first password setup prompt when email already exists via OAuth
   const [oauthExistsPrompt, setOauthExistsPrompt] = useState<{
@@ -254,6 +265,219 @@ export function LoginForm({
     } finally {
       setIsResending(false);
     }
+  }
+
+  async function handleRequestPasswordReset(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setFormError(null);
+    setInfoMessage(null);
+    setIsSubmitting(true);
+    try {
+      const res = await requestPasswordReset(resetEmail);
+      setInfoMessage(res.message);
+      setResetStep("confirm");
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : "Could not send password reset code.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  async function handleConfirmPasswordReset(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setFormError(null);
+    setInfoMessage(null);
+
+    const rules = checkPasswordRules(resetNewPassword);
+    if (!rules.length || !rules.upper || !rules.lower || !rules.digit) {
+      setFormError(
+        "Password must be at least 8 characters and include uppercase, lowercase, and a number.",
+      );
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setFormError("Passwords do not match.");
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await confirmPasswordReset({
+        email: resetEmail,
+        code: resetCode.trim(),
+        newPassword: resetNewPassword,
+      });
+      setLoginEmail(resetEmail.trim().toLowerCase());
+      setLoginPassword("");
+      setResetStep("idle");
+      setResetCode("");
+      setResetNewPassword("");
+      setResetConfirmPassword("");
+      setActiveTab("signin");
+      setInfoMessage(res.message);
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : "Could not reset password.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  if (resetStep !== "idle") {
+    const resetRules = checkPasswordRules(resetNewPassword);
+    return (
+      <div className={cn("flex flex-col gap-6", className)} {...props}>
+        <Card>
+          <CardHeader className="text-center">
+            <div className="mx-auto mb-2 flex size-10 items-center justify-center rounded-full bg-primary/10 text-primary">
+              <KeyRound className="size-5" />
+            </div>
+            <CardTitle className="text-xl">Reset password</CardTitle>
+            <CardDescription>
+              {resetStep === "request"
+                ? "Enter your email to receive a password reset code"
+                : `Enter the reset code sent to ${resetEmail}`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {resetStep === "request" ? (
+              <form onSubmit={handleRequestPasswordReset}>
+                <FieldGroup>
+                  <Field>
+                    <FieldLabel htmlFor="reset-email">Email</FieldLabel>
+                    <Input
+                      id="reset-email"
+                      type="email"
+                      autoComplete="email"
+                      placeholder="you@example.com"
+                      value={resetEmail}
+                      onChange={(e) => setResetEmail(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  {formError && (
+                    <FieldError className="text-center">{formError}</FieldError>
+                  )}
+                  <Field>
+                    <Button type="submit" disabled={isSubmitting}>
+                      {isSubmitting && <Loader2 className="animate-spin" />}
+                      Send reset code
+                    </Button>
+                  </Field>
+                  <Field>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => {
+                        setResetStep("idle");
+                        setFormError(null);
+                      }}
+                    >
+                      Back to sign in
+                    </Button>
+                  </Field>
+                </FieldGroup>
+              </form>
+            ) : (
+              <form onSubmit={handleConfirmPasswordReset}>
+                <FieldGroup>
+                  {infoMessage && (
+                    <p className="rounded-md bg-muted px-3 py-2 text-center text-xs text-muted-foreground">
+                      {infoMessage}
+                    </p>
+                  )}
+                  <Field>
+                    <FieldLabel htmlFor="reset-code">Reset code</FieldLabel>
+                    <Input
+                      id="reset-code"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      placeholder="123456"
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="reset-new-password">
+                      New password
+                    </FieldLabel>
+                    <Input
+                      id="reset-new-password"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder="Create a strong password"
+                      value={resetNewPassword}
+                      onChange={(e) => setResetNewPassword(e.target.value)}
+                      required
+                    />
+                    <ul className="grid grid-cols-2 gap-1 pt-1 text-xs text-muted-foreground">
+                      <PasswordRuleItem
+                        met={resetRules.length}
+                        label="8+ characters"
+                      />
+                      <PasswordRuleItem
+                        met={resetRules.upper}
+                        label="Uppercase letter"
+                      />
+                      <PasswordRuleItem
+                        met={resetRules.lower}
+                        label="Lowercase letter"
+                      />
+                      <PasswordRuleItem
+                        met={resetRules.digit}
+                        label="One number"
+                      />
+                    </ul>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="reset-confirm-password">
+                      Confirm new password
+                    </FieldLabel>
+                    <Input
+                      id="reset-confirm-password"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder="Repeat your new password"
+                      value={resetConfirmPassword}
+                      onChange={(e) => setResetConfirmPassword(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  {formError && (
+                    <FieldError className="text-center">{formError}</FieldError>
+                  )}
+                  <Field>
+                    <Button type="submit" disabled={isSubmitting}>
+                      {isSubmitting && <Loader2 className="animate-spin" />}
+                      Update password
+                    </Button>
+                  </Field>
+                  <Field>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => {
+                        setResetStep("idle");
+                        setFormError(null);
+                      }}
+                    >
+                      Back to sign in
+                    </Button>
+                  </Field>
+                </FieldGroup>
+              </form>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+    );
   }
 
   if (oauthExistsPrompt) {
@@ -438,7 +662,21 @@ export function LoginForm({
                     />
                   </Field>
                   <Field>
-                    <FieldLabel htmlFor="login-password">Password</FieldLabel>
+                    <div className="flex items-center justify-between">
+                      <FieldLabel htmlFor="login-password">Password</FieldLabel>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetEmail(loginEmail);
+                          setResetStep("request");
+                          setFormError(null);
+                          setInfoMessage(null);
+                        }}
+                        className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                      >
+                        Forgot password?
+                      </button>
+                    </div>
                     <Input
                       id="login-password"
                       type="password"
