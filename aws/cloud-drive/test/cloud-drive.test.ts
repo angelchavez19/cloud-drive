@@ -99,4 +99,65 @@ describe('CloudDriveStack Cognito Auth', () => {
       SupportedIdentityProviders: Match.arrayWith(['COGNITO', 'Google']),
     });
   });
+
+  test('provisions private S3 files bucket with CORS and DynamoDB single-table with GSIs', () => {
+    const app = new cdk.App();
+    const stack = new CloudDriveStack(app, 'TestStorageStack', {
+      cognitoDomainPrefix: 'test-cloud-drive',
+      frontendOrigins: ['http://localhost:3000'],
+      itemsTableName: 'cloud-drive-items',
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        BlockPublicPolicy: true,
+        IgnorePublicAcls: true,
+        RestrictPublicBuckets: true,
+      },
+      BucketEncryption: {
+        ServerSideEncryptionConfiguration: Match.arrayWith([
+          Match.objectLike({
+            ServerSideEncryptionByDefault: {
+              SSEAlgorithm: 'AES256',
+            },
+          }),
+        ]),
+      },
+      CorsConfiguration: {
+        CorsRules: Match.arrayWith([
+          Match.objectLike({
+            AllowedOrigins: ['http://localhost:3000'],
+            AllowedMethods: Match.arrayWith(['GET', 'PUT', 'HEAD']),
+          }),
+        ]),
+      },
+    });
+
+    template.hasResourceProperties('AWS::DynamoDB::GlobalTable', {
+      TableName: 'cloud-drive-items',
+      KeySchema: [
+        { AttributeName: 'PK', KeyType: 'HASH' },
+        { AttributeName: 'SK', KeyType: 'RANGE' },
+      ],
+      GlobalSecondaryIndexes: Match.arrayWith([
+        Match.objectLike({
+          IndexName: 'GSI1',
+          KeySchema: [
+            { AttributeName: 'GSI1PK', KeyType: 'HASH' },
+            { AttributeName: 'GSI1SK', KeyType: 'RANGE' },
+          ],
+        }),
+        Match.objectLike({
+          IndexName: 'GSI2',
+          KeySchema: [
+            { AttributeName: 'GSI2PK', KeyType: 'HASH' },
+            { AttributeName: 'GSI2SK', KeyType: 'RANGE' },
+          ],
+        }),
+      ]),
+    });
+  });
 });

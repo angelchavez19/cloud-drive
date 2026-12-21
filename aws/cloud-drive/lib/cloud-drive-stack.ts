@@ -1,8 +1,10 @@
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib/core';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
 
 export interface CloudDriveStackProps extends cdk.StackProps {
@@ -28,6 +30,18 @@ export interface CloudDriveStackProps extends cdk.StackProps {
    * Google OAuth2 Client Secret (from Google Cloud Console).
    */
   readonly googleClientSecret?: string;
+  /**
+   * Allowed browser origins for direct S3 presigned URL uploads/downloads.
+   */
+  readonly frontendOrigins?: string[];
+  /**
+   * Optional explicit S3 bucket name for file storage.
+   */
+  readonly filesBucketName?: string;
+  /**
+   * Optional DynamoDB table name for file/folder metadata and user quotas.
+   */
+  readonly itemsTableName?: string;
 }
 
 export class CloudDriveStack extends cdk.Stack {
@@ -35,6 +49,8 @@ export class CloudDriveStack extends cdk.Stack {
   public readonly userPoolDomain: cognito.UserPoolDomain;
   public readonly userPoolClient: cognito.UserPoolClient;
   public readonly preSignUpLambda: lambda.Function;
+  public readonly filesBucket: s3.Bucket;
+  public readonly itemsTable: dynamodb.TableV2;
 
   constructor(scope: Construct, id: string, props: CloudDriveStackProps = {}) {
     super(scope, id, props);
@@ -221,6 +237,91 @@ export class CloudDriveStack extends cdk.Stack {
       value: `${this.userPoolDomain.baseUrl()}/oauth2/idpresponse`,
       description:
         'Authorized redirect URI to register in Google Cloud Console (AWS)',
+    });
+
+    const frontendOrigins =
+      props.frontendOrigins ??
+      parseCsvEnv(process.env.FRONTEND_URL, logoutUrls);
+
+    this.filesBucket = new s3.Bucket(this, 'CloudDriveFilesBucket', {
+      bucketName: props.filesBucketName ?? (process.env.S3_BUCKET_NAME || undefined),
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      cors: [
+        {
+          allowedMethods: [
+            s3.HttpMethods.GET,
+            s3.HttpMethods.PUT,
+            s3.HttpMethods.HEAD,
+          ],
+          allowedOrigins: frontendOrigins,
+          allowedHeaders: ['*'],
+          exposedHeaders: ['ETag'],
+          maxAge: 3600,
+        },
+      ],
+      lifecycleRules: [
+        {
+          id: 'AbortIncompleteMultipartUploads',
+          abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
+        },
+      ],
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+    });
+
+    this.itemsTable = new dynamodb.TableV2(this, 'CloudDriveItemsTable', {
+      tableName:
+        props.itemsTableName ??
+        process.env.DYNAMODB_TABLE_NAME ??
+        'cloud-drive-items',
+      partitionKey: {
+        name: 'PK',
+        type: dynamodb.AttributeType.STRING,
+      },
+      sortKey: {
+        name: 'SK',
+        type: dynamodb.AttributeType.STRING,
+      },
+      globalSecondaryIndexes: [
+        {
+          indexName: 'GSI1',
+          partitionKey: {
+            name: 'GSI1PK',
+            type: dynamodb.AttributeType.STRING,
+          },
+          sortKey: {
+            name: 'GSI1SK',
+            type: dynamodb.AttributeType.STRING,
+          },
+          projectionType: dynamodb.ProjectionType.ALL,
+        },
+        {
+          indexName: 'GSI2',
+          partitionKey: {
+            name: 'GSI2PK',
+            type: dynamodb.AttributeType.STRING,
+          },
+          sortKey: {
+            name: 'GSI2SK',
+            type: dynamodb.AttributeType.STRING,
+          },
+          projectionType: dynamodb.ProjectionType.ALL,
+        },
+      ],
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    new cdk.CfnOutput(this, 'FilesBucketName', {
+      value: this.filesBucket.bucketName,
+      description: 'Private S3 bucket for CloudDrive user files (S3_BUCKET_NAME)',
+    });
+
+    new cdk.CfnOutput(this, 'ItemsTableName', {
+      value: this.itemsTable.tableName,
+      description:
+        'DynamoDB single-table for CloudDrive metadata and quotas (DYNAMODB_TABLE_NAME)',
     });
   }
 }
