@@ -1,0 +1,123 @@
+# Architecture Decision Records (DECISIONS)
+
+Technical and architectural decisions for **CloudDrive**.
+
+---
+
+## ADR-001: Hybrid Amazon Cognito Authentication (OAuth2 + Email/Password + OAuth-First Linking)
+
+- **Status**: Accepted and Implemented
+- **Context**: CloudDrive needs both Google OAuth2 and email/password authentication without creating duplicate accounts or opening account pre-hijacking vectors.
+- **Decision**:
+  - Use an Amazon Cognito User Pool with `Authorization Code + PKCE (S256)` for OAuth2 and `USER_PASSWORD_AUTH` for email/password sign-in, backed by `HttpOnly` cookies verified against JWKS.
+  - When an existing confirmed email/password user signs in via Google (with `email_verified=true`), a `PreSignUp` Lambda trigger (plus callback reconciliation in Go for LocalStack) links the Google identity via `AdminLinkProviderForUser` and deletes any `UNCONFIRMED` native squatter account.
+  - When an email already exists via OAuth and someone tries to register a password, the submitted password is discarded immediately and fresh OAuth authentication is required first to mint a single-use, 5-minute server-side step-up token bound to `(sub, email)` before `POST /auth/password/setup` is allowed.
+- **Consequences**: Unified user identity (`sub`) across sign-in methods and strong defense against pre-hijacking and CSRF; requires IAM permissions for Cognito admin calls on the backend.
+
+---
+
+## ADR-002: S3 + DynamoDB Single-Table with Direct Client Uploads (Presigned & Multipart)
+
+- **Status**: Accepted and Implemented
+- **Context**: Proxying large file uploads through the Go API server wastes memory and bandwidth and limits horizontal scalability.
+- **Decision**:
+  - Store user objects in a private **Amazon S3** bucket (`BLOCK_ALL`, `S3_MANAGED` encryption, `enforceSSL`) isolated under `users/<userSub>/<itemId>/<sanitizedFilename>`.
+  - Store file/folder metadata, user quotas, and public share links in a single **Amazon DynamoDB** table (`cloud-drive-items`) using `PK`/`SK`, `GSI1` (folder listing and per-file shares), and `GSI2` (recent files and trash).
+  - Upload directly from the browser using a single presigned `PUT` for files `< 20 MB` and **S3 Multipart Upload** (`8 MB` parts, up to 3 concurrent parts, retries, and `AbortMultipartUpload` cancellation) for larger files up to `2 GB`. Always confirm authoritative file size via S3 `HeadObject` before activating an item or updating storage quota.
+- **Consequences**: Fast, low-memory Go backend that only handles metadata and SigV4 signing.
+
+---
+
+## ADR-003: Pure-Go Stdlib AWS Clients with SigV4 Signing
+
+- **Status**: Accepted and Implemented
+- **Context**: Keep the Go backend lightweight with zero external dependencies, fast offline compilation, and deterministic HTTP-level unit tests.
+- **Decision**: Maintain an internal AWS Signature Version 4 signer (`backend/internal/awsclient/sigv4.go`) using Go's standard library for Cognito IDP, DynamoDB JSON API, S3 (presigned URLs, object operations, and multipart XML), and SQS.
+- **Consequences**: Tiny static binary and zero external dependency tree in `backend/go.mod`. For future ECS/App Runner deployments with dynamic IAM Task Roles, credential loading can be extended with the ECS/IMDS metadata endpoint or `aws-sdk-go-v2/config`.
+
+---
+
+## ADR-004: Asynchronous Thumbnail Architecture (`S3 -> SQS (+ DLQ) -> Go Worker/Lambda`)
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-20
+
+### Context
+In CloudDrive's grid view, users expect crisp visual previews for images and common documents (PDF, Word, Excel, PowerPoint, text/code) without downloading raw multi-megabyte originals. Three key architectural questions had to be evaluated:
+1. Should we introduce **Redis + workers** or use **AWS event-driven serverless primitives (S3 + SQS + Lambda)**?
+2. Do **images** actually need generated thumbnails, or can we just render the original image directly?
+3. Which file types should have thumbnails, and should eligibility be evaluated by **file extension**, **MIME type**, or **magic bytes**?
+
+---
+
+### Decision 1: `S3 -> SQS (+ DLQ) -> Go Processor` Instead of Redis
+
+| Criterion | A. Redis + Worker (BullMQ/Asynq) | B. S3 Event -> Lambda Direct | C. S3 Event -> SQS (+ DLQ) -> Go Processor *(Chosen)* | D. On-Demand (CloudFront + Lambda@Edge) |
+| --- | --- | --- | --- | --- |
+| **Idle AWS cost** | High (~$15–$50/mo ElastiCache + compute) | **$0** | **$0** | **$0** |
+| **Operational overhead** | High (Redis cluster, AOF/RDB persistence, workers) | Low | Low (fully managed AWS queues) | High (CloudFront Signed Cookies for private files) |
+| **Burst handling (100+ uploads)** | Good | Weak (sudden concurrent Lambda spikes / throttling) | **Excellent** (SQS buffering + controlled concurrency) | Weak (latency on first folder open) |
+| **Failure isolation** | Library-managed retries | Limited async retry visibility | **Excellent** (Visibility Timeout + **Dead-Letter Queue**) | Errors surface in user requests |
+| **LocalStack parity** | Requires extra Redis container | Flaky in LocalStack Community (Docker-in-Docker) | **Excellent** (native `S3 -> SQS` in LocalStack + Go poller) | Not supported cleanly in LocalStack |
+
+```mermaid
+flowchart LR
+  Browser["Browser (Direct S3 Upload)"] -->|"PUT users/..."| S3["Amazon S3 (prefix: users/)"]
+  S3 -->|"ObjectCreated (prefix: users/)"| SQS["Amazon SQS Queue"]
+  SQS -->|"After 3 failed receives"| DLQ["SQS Dead-Letter Queue"]
+  SQS -->|"AWS: Lambda / Local: Go SQS Worker"| Worker["Go Thumbnail Processor"]
+  Worker -->|"GET original + PUT thumbnails/..."| S3
+  Worker -->|"Set thumbnailKey & thumbnailStatus=READY"| DDB["Amazon DynamoDB"]
+```
+
+- **No Redis**: Avoiding Redis eliminates fixed ElastiCache cost and operational complexity while staying 100% native to AWS.
+- **Zero infinite recursion**: S3 notifications filter strictly on the `users/` prefix, while generated thumbnails are written under `thumbnails/<userSub>/<itemId>.jpg`. Writing a thumbnail can never re-trigger the pipeline.
+- **Same Go engine in AWS and LocalStack**: The core package (`backend/internal/thumbnail`) runs as a background SQS long-polling worker inside the Go backend (ideal for LocalStack and ECS/App Runner) and can also be deployed as a standalone AWS Lambda binary (`provided.al2023`).
+
+---
+
+### Decision 2: Do Images Need Thumbnails, or Should We Render Originals Directly?
+
+**Yes — images definitely need thumbnails.**
+
+- Modern smartphone and DSLR photos are routinely **3–12 MB** (`4000×3000` px or larger). Rendering 30 original photos directly in Grid View forces the browser to download **150–300 MB** of raw bytes, decode ~360 megapixels into GPU/RAM (causing jank or mobile browser crashes), and incur unnecessary S3 egress charges.
+- A resized `400×400` max JPEG thumbnail is typically **10–25 KB** (**100×–500× smaller**).
+- **Optimization**: If an uploaded image is already tiny (`<= 64 KB` and `<= 400×400` px), it can be re-encoded/stored quickly with negligible cost; all larger images are downscaled cleanly using area-averaged/bilinear resampling while preserving aspect ratio.
+- **Decompression-bomb protection**: Always inspect image dimensions with `image.DecodeConfig` *before* full pixel decoding and reject images exceeding `40 megapixels` or `10000×10000` px (or `> 25 MB` file size).
+
+---
+
+### Decision 3: Supported File Types (Allowlist) and MIME vs. Extension vs. Magic Bytes
+
+#### Why NOT Generate Thumbnails for Every File Type?
+Generating thumbnails for arbitrary binaries (`.exe`, `.dmg`, `.iso`, `.zip`, `.tar.gz`, encrypted blobs, huge videos) wastes compute, increases attack surface for parser vulnerabilities, and adds no visual value over clean file-type icons. Therefore, CloudDrive uses an **explicit allowlist**:
+
+| Category | Supported Formats | Thumbnail Generation Strategy (Pure Go) |
+| --- | --- | --- |
+| **Images** | JPEG, PNG, GIF | Real aspect-preserving downscaled JPEG (max `400×400` px) |
+| **Word Documents** | `.docx` | Inspects OOXML ZIP (`word/document.xml`), extracts opening paragraphs, renders a `400×300` miniature document page card |
+| **PDF Documents** | `.pdf` | Validates `%PDF-` header, extracts title/page count/readable text snippets, renders a `400×300` miniature PDF page card |
+| **Spreadsheets & Slides** | `.xlsx`, `.pptx` | Inspects OOXML ZIP (`xl/sharedStrings.xml`, `ppt/slides/slide1.xml`), extracts text snippets, renders a `400×300` miniature preview card |
+| **Text / Markdown / Code** | `.txt`, `.md`, `.json`, `.csv`, `.yaml`, `.xml`, `.html`, `.css`, `.js`, `.ts`, `.go`, `.py`, `.sql`, `.log` | Validates non-binary UTF-8 content, renders a `400×300` miniature text/code page card |
+| **Excluded Types** | Executables, archives (`.zip`/`.tar`), disk images, videos/audio, unknown binaries | Skipped immediately (`thumbnailStatus = NONE`); UI renders semantic icon |
+
+> Note: Keeping a clean renderer abstraction allows upgrading PDF/Office rasterization later (e.g., containerized Lambda with `poppler`/`libreoffice` or `ffmpeg` for video frames) without changing the `S3 -> SQS (+ DLQ)` pipeline, DynamoDB schema, or API contract.
+
+#### Evaluation: Extension vs. MIME Type vs. Magic Bytes
+- **File extension alone (insufficient)**: Easily spoofed (`malware.exe` renamed to `photo.jpg`), inconsistent across aliases (`.jpg`/`.jpeg`, `.htm`/`.html`), and absent on extensionless files.
+- **Client-supplied MIME (`Content-Type`) alone (insufficient)**: Browsers frequently report `application/octet-stream` or empty strings for `.docx`, `.xlsx`, `.md`, `.ts`, or `.csv` on Windows/Linux, and clients can spoof headers.
+- **Chosen Strategy — 3-Layer Hybrid Detection**:
+  1. **Fast Pre-Download Gate (Normalized MIME + Extension Allowlist)**: Before downloading from S3 (and on upload completion), check whether either the normalized MIME type or the extension is in the allowlist. Unsupported files (e.g., `.zip`, `.mp4`, `.exe`) are skipped immediately without incurring an S3 `GetObject` call.
+  2. **Authoritative Magic-Byte & Container Sniffing (Post-Download)**: After downloading (capped at `25 MB` via `io.LimitReader`), inspect actual file bytes before parsing:
+     - JPEG (`FF D8 FF`), PNG (`89 50 4E 47`), GIF (`GIF87a`/`GIF89a`)
+     - PDF (`%PDF-`)
+     - OOXML (`PK 03 04` ZIP header **plus** required internal entry: `word/document.xml` for Word, `xl/workbook.xml` for Excel, `ppt/presentation.xml` for PowerPoint — preventing generic `.zip` files from masquerading as Office docs)
+     - Text/Code: valid UTF-8 with no NUL bytes (blocks binary files renamed to `.txt`)
+  3. **Safe Failure**: If actual bytes do not match any allowed format (e.g., a spoofed extension), abort safely and mark `thumbnailStatus = FAILED` (or `NONE`) without crashing or retrying endlessly.
+
+---
+
+### Serving & Lifecycle
+- **No N+1 requests**: `GET /api/items` embeds a short-lived (15 min) presigned `thumbnailUrl` directly on items where `thumbnailStatus == READY`, so Grid View renders all thumbnails in parallel immediately.
+- **Idempotency**: SQS delivers *at-least-once*. The processor skips work if `thumbnailStatus == READY` already exists for the item.
+- **Cleanup**: `DeleteItemPermanently` and `EmptyTrash` also delete `thumbnailKey` from S3 so no orphaned thumbnails remain.
