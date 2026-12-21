@@ -23,12 +23,15 @@ const (
 	cookieOAuthProvider    = "cd_oauth_provider"
 	cookieOAuthLinkRetry   = "cd_oauth_link_retry"
 	cookieSetPasswordToken = "cd_set_password_token"
+	cookieMFASession       = "cd_mfa_session"
+	cookieMFAEmail         = "cd_mfa_email"
 
 	intentSetPassword = "set_password"
 
 	oauthTransientMaxAge = 60 * 10           // 10 minutes
 	oauthRetryMaxAge     = 60 * 2            // 2 minutes
 	setPasswordMaxAge    = 60 * 5            // 5 minutes
+	mfaChallengeMaxAge   = 60 * 3            // 3 minutes
 	refreshTokenMaxAge   = 60 * 60 * 24 * 30 // 30 days
 )
 
@@ -72,8 +75,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/me", h.HandleMe)
 	mux.HandleFunc("POST /auth/refresh", h.HandleRefresh)
 
-	// Email & password + OAuth-first password setup routes
+	// Email & password + OAuth-first password setup + TOTP MFA routes
 	mux.HandleFunc("POST /auth/login/password", h.HandlePasswordLogin)
+	mux.HandleFunc("POST /auth/login/mfa", h.HandleMFALoginVerify)
 	mux.HandleFunc("POST /auth/register", h.HandleRegister)
 	mux.HandleFunc("POST /auth/confirm", h.HandleConfirmSignUp)
 	mux.HandleFunc("POST /auth/confirm/resend", h.HandleResendConfirmation)
@@ -82,6 +86,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/password/change", h.HandleChangePassword)
 	mux.HandleFunc("GET /auth/password/setup/status", h.HandlePasswordSetupStatus)
 	mux.HandleFunc("POST /auth/password/setup", h.HandlePasswordSetup)
+	mux.HandleFunc("POST /auth/mfa/setup", h.HandleMFASetup)
+	mux.HandleFunc("POST /auth/mfa/verify", h.HandleMFAVerify)
+	mux.HandleFunc("POST /auth/mfa/disable", h.HandleMFADisable)
 }
 
 func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +266,7 @@ func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.clearPasswordSetupCookie(w, r)
+	h.clearMFACookies(w)
 	h.clearSessionCookies(w)
 
 	if len(h.cfg.MissingCognitoVars()) == 0 {
@@ -279,6 +287,7 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.enrichUserAuthMethods(r.Context(), user)
+	h.enrichUserMFAStatus(r.Context(), readCookieValue(r, cookieAccessToken), user)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"user":          user,
@@ -320,6 +329,7 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.enrichUserAuthMethods(r.Context(), user)
+	h.enrichUserMFAStatus(r.Context(), tokens.AccessToken, user)
 	h.setSessionCookies(w, tokens)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,

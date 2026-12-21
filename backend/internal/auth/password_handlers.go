@@ -78,6 +78,18 @@ func (h *Handler) HandlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 
 	tokens, err := h.cognito.InitiatePasswordAuth(r.Context(), email, req.Password)
 	if err != nil {
+		if chErr, ok := asAuthChallengeError(err); ok && chErr.ChallengeName == "SOFTWARE_TOKEN_MFA" && chErr.Session != "" {
+			// Store Cognito's ephemeral MFA challenge session in HttpOnly cookies so JS never sees it.
+			h.setCookie(w, cookieMFASession, chErr.Session, mfaChallengeMaxAge)
+			h.setCookie(w, cookieMFAEmail, email, mfaChallengeMaxAge)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"authenticated": false,
+				"mfaRequired":   true,
+				"challengeName": chErr.ChallengeName,
+				"message":       "Enter the 6-digit code from your authenticator app.",
+			})
+			return
+		}
 		if apiErr, ok := asCognitoError(err); ok {
 			switch {
 			case apiErr.IsType("UserNotConfirmedException"):
@@ -115,7 +127,9 @@ func (h *Handler) HandlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.enrichUserAuthMethods(r.Context(), user)
+	h.enrichUserMFAStatus(r.Context(), tokens.AccessToken, user)
 	h.clearPasswordSetupCookie(w, r)
+	h.clearMFACookies(w)
 	h.setSessionCookies(w, tokens)
 
 	writeJSON(w, http.StatusOK, map[string]any{

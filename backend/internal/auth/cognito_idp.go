@@ -285,6 +285,23 @@ func (c *CognitoClient) GlobalSignOut(ctx context.Context, accessToken string) e
 	return c.callIDP(ctx, "GlobalSignOut", payload, nil, false)
 }
 
+type AuthChallengeError struct {
+	ChallengeName string
+	Session       string
+}
+
+func (e *AuthChallengeError) Error() string {
+	return fmt.Sprintf("cognito auth challenge required: %s", e.ChallengeName)
+}
+
+func asAuthChallengeError(err error) (*AuthChallengeError, bool) {
+	var chErr *AuthChallengeError
+	if errors.As(err, &chErr) {
+		return chErr, true
+	}
+	return nil, false
+}
+
 func (c *CognitoClient) InitiatePasswordAuth(ctx context.Context, email, password string) (*TokenResponse, error) {
 	authParams := map[string]string{
 		"USERNAME": email,
@@ -302,6 +319,7 @@ func (c *CognitoClient) InitiatePasswordAuth(ctx context.Context, email, passwor
 
 	var raw struct {
 		ChallengeName        string `json:"ChallengeName"`
+		Session              string `json:"Session"`
 		AuthenticationResult *struct {
 			IDToken      string `json:"IdToken"`
 			AccessToken  string `json:"AccessToken"`
@@ -315,7 +333,10 @@ func (c *CognitoClient) InitiatePasswordAuth(ctx context.Context, email, passwor
 	}
 	if raw.AuthenticationResult == nil || raw.AuthenticationResult.IDToken == "" {
 		if raw.ChallengeName != "" {
-			return nil, fmt.Errorf("unexpected Cognito auth challenge: %s", raw.ChallengeName)
+			return nil, &AuthChallengeError{
+				ChallengeName: raw.ChallengeName,
+				Session:       raw.Session,
+			}
 		}
 		return nil, errors.New("Cognito InitiateAuth returned no tokens")
 	}
@@ -327,6 +348,120 @@ func (c *CognitoClient) InitiatePasswordAuth(ctx context.Context, email, passwor
 		ExpiresIn:    raw.AuthenticationResult.ExpiresIn,
 		TokenType:    raw.AuthenticationResult.TokenType,
 	}, nil
+}
+
+func (c *CognitoClient) RespondToSoftwareTokenMFA(ctx context.Context, email, session, totpCode string) (*TokenResponse, error) {
+	responses := map[string]string{
+		"USERNAME":                email,
+		"SOFTWARE_TOKEN_MFA_CODE": totpCode,
+	}
+	if hash := c.secretHash(email); hash != "" {
+		responses["SECRET_HASH"] = hash
+	}
+
+	payload := map[string]any{
+		"ClientId":           c.cfg.CognitoClientID,
+		"ChallengeName":      "SOFTWARE_TOKEN_MFA",
+		"Session":            session,
+		"ChallengeResponses": responses,
+	}
+
+	var raw struct {
+		ChallengeName        string `json:"ChallengeName"`
+		AuthenticationResult *struct {
+			IDToken      string `json:"IdToken"`
+			AccessToken  string `json:"AccessToken"`
+			RefreshToken string `json:"RefreshToken"`
+			ExpiresIn    int    `json:"ExpiresIn"`
+			TokenType    string `json:"TokenType"`
+		} `json:"AuthenticationResult"`
+	}
+	if err := c.callIDP(ctx, "RespondToAuthChallenge", payload, &raw, false); err != nil {
+		return nil, err
+	}
+	if raw.AuthenticationResult == nil || raw.AuthenticationResult.IDToken == "" {
+		return nil, errors.New("Cognito RespondToAuthChallenge returned no tokens")
+	}
+
+	return &TokenResponse{
+		IDToken:      raw.AuthenticationResult.IDToken,
+		AccessToken:  raw.AuthenticationResult.AccessToken,
+		RefreshToken: raw.AuthenticationResult.RefreshToken,
+		ExpiresIn:    raw.AuthenticationResult.ExpiresIn,
+		TokenType:    raw.AuthenticationResult.TokenType,
+	}, nil
+}
+
+func (c *CognitoClient) AssociateSoftwareToken(ctx context.Context, accessToken string) (string, error) {
+	payload := map[string]any{
+		"AccessToken": accessToken,
+	}
+	var resp struct {
+		SecretCode string `json:"SecretCode"`
+	}
+	if err := c.callIDP(ctx, "AssociateSoftwareToken", payload, &resp, false); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(resp.SecretCode) == "" {
+		return "", errors.New("Cognito AssociateSoftwareToken returned empty SecretCode")
+	}
+	return strings.TrimSpace(resp.SecretCode), nil
+}
+
+func (c *CognitoClient) VerifySoftwareToken(ctx context.Context, accessToken, userCode, friendlyDeviceName string) error {
+	payload := map[string]any{
+		"AccessToken": accessToken,
+		"UserCode":    userCode,
+	}
+	if strings.TrimSpace(friendlyDeviceName) != "" {
+		payload["FriendlyDeviceName"] = strings.TrimSpace(friendlyDeviceName)
+	}
+	var resp struct {
+		Status string `json:"Status"`
+	}
+	if err := c.callIDP(ctx, "VerifySoftwareToken", payload, &resp, false); err != nil {
+		return err
+	}
+	if resp.Status != "" && !strings.EqualFold(resp.Status, "SUCCESS") {
+		return errors.New("software token verification failed")
+	}
+	return nil
+}
+
+func (c *CognitoClient) SetUserMFAPreference(ctx context.Context, accessToken string, enabled bool) error {
+	payload := map[string]any{
+		"AccessToken": accessToken,
+		"SoftwareTokenMfaSettings": map[string]any{
+			"Enabled":      enabled,
+			"PreferredMfa": enabled,
+		},
+	}
+	return c.callIDP(ctx, "SetUserMFAPreference", payload, nil, false)
+}
+
+func (c *CognitoClient) GetUserMFAStatus(ctx context.Context, accessToken string) (bool, error) {
+	if strings.TrimSpace(accessToken) == "" {
+		return false, nil
+	}
+	payload := map[string]any{
+		"AccessToken": accessToken,
+	}
+	var resp struct {
+		PreferredMfaSetting string   `json:"PreferredMfaSetting"`
+		UserMFASettingList  []string `json:"UserMFASettingList"`
+	}
+	if err := c.callIDP(ctx, "GetUser", payload, &resp, false); err != nil {
+		return false, err
+	}
+	if strings.EqualFold(resp.PreferredMfaSetting, "SOFTWARE_TOKEN_MFA") {
+		return true, nil
+	}
+	for _, setting := range resp.UserMFASettingList {
+		if strings.EqualFold(setting, "SOFTWARE_TOKEN_MFA") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func escapeCognitoFilter(val string) string {

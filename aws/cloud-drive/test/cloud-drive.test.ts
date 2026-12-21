@@ -19,6 +19,8 @@ describe('CloudDriveStack Cognito Auth', () => {
       UserPoolName: 'cloud-drive-users',
       UsernameAttributes: ['email'],
       AutoVerifiedAttributes: ['email'],
+      MfaConfiguration: 'OPTIONAL',
+      EnabledMfas: ['SOFTWARE_TOKEN_MFA'],
     });
 
     template.hasResourceProperties('AWS::Cognito::UserPoolDomain', {
@@ -368,5 +370,16 @@ describe('CloudDriveStack Cognito Auth', () => {
         ]),
       }),
     });
+  });
+
+  test('rejects non-HTTPS alarmWebhookUrl during synthesis', () => {
+    const app = new cdk.App();
+    expect(
+      () =>
+        new CloudDriveStack(app, 'TestInsecureWebhookStack', {
+          cognitoDomainPrefix: 'insecure-webhook',
+          alarmWebhookUrl: 'http://hooks.example.com/insecure',
+        }),
+    ).toThrow(/https:\/\//);
   });
 });

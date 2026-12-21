@@ -33,6 +33,7 @@ type User struct {
 	EmailVerified bool              `json:"emailVerified"`
 	Username      string            `json:"username,omitempty"`
 	HasPassword   bool              `json:"hasPassword"`
+	MFAEnabled    bool              `json:"mfaEnabled"`
 	Providers     []string          `json:"providers,omitempty"`
 	Identities    []CognitoIdentity `json:"-"`
 	AuthTime      int64             `json:"-"`

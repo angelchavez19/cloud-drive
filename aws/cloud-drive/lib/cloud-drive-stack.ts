@@ -250,6 +250,11 @@ export class CloudDriveStack extends cdk.Stack {
         requireSymbols: false,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      mfa: cognito.Mfa.OPTIONAL,
+      mfaSecondFactor: {
+        sms: false,
+        otp: true,
+      },
       lambdaTriggers: {
         preSignUp: this.preSignUpLambda,
       },
