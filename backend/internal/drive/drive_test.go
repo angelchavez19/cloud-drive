@@ -1,0 +1,444 @@
+package drive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"cloud-drive/backend/internal/auth"
+	"cloud-drive/backend/internal/awsclient"
+	"cloud-drive/backend/internal/config"
+)
+
+func TestDriveEndToEndUploadFolderMoveTrashRestoreAndQuota(t *testing.T) {
+	env := newMockDriveEnv(t, 1024*1024, 10*1024*1024)
+	defer env.Close()
+
+	// 1. Create folder "Projects" and nested folder "Q4"
+	projects := env.createFolder(t, "user-a", RootFolderID, "Projects")
+	q4 := env.createFolder(t, "user-a", projects.ID, "Q4")
+
+	// Duplicate folder in same parent returns 409
+	dupRec := env.doJSON("user-a", http.MethodPost, "/api/folders", map[string]any{
+		"parentId": RootFolderID,
+		"name":     "projects",
+	})
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate folder name, got %d", dupRec.Code)
+	}
+
+	// Circular move: moving "Projects" into "Q4" must be rejected (400)
+	circRec := env.doJSON("user-a", http.MethodPatch, "/api/items/"+projects.ID, map[string]any{
+		"parentId": q4.ID,
+	})
+	if circRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on circular folder move, got %d: %s", circRec.Code, circRec.Body.String())
+	}
+
+	// 2. Upload file into Q4 using presigned PUT URL + complete
+	fileBytes := []byte("hello minimalist cloud drive")
+	initRec := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"parentId": q4.ID,
+		"name":     "notes.txt",
+		"mimeType": "text/plain",
+		"size":     len(fileBytes),
+	})
+	if initRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on upload-url, got %d: %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp UploadInitResult
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	if initResp.UploadURL == "" || initResp.Item.Status != StatusPending {
+		t.Fatalf("unexpected upload init response: %+v", initResp)
+	}
+
+	// Complete BEFORE uploading bytes to S3 must fail (400 upload_not_found)
+	earlyRec := env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/complete", nil)
+	if earlyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when S3 object not uploaded yet, got %d", earlyRec.Code)
+	}
+
+	// Perform actual PUT to presigned S3 URL
+	putReq, err := http.NewRequest(http.MethodPut, initResp.UploadURL, bytes.NewReader(fileBytes))
+	if err != nil {
+		t.Fatalf("creating PUT request: %v", err)
+	}
+	putReq.Header.Set("Content-Type", "text/plain")
+	putResp, err := env.server.Client().Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("presigned PUT failed: err=%v status=%v", err, putResp)
+	}
+	putResp.Body.Close()
+
+	// Complete upload -> marks ACTIVE and increments quota
+	compRec := env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/complete", nil)
+	if compRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on complete, got %d: %s", compRec.Code, compRec.Body.String())
+	}
+
+	// Verify quota updated
+	quotaRec := env.doJSON("user-a", http.MethodGet, "/api/storage/quota", nil)
+	var quota Quota
+	_ = json.Unmarshal(quotaRec.Body.Bytes(), &quota)
+	if quota.UsedBytes != int64(len(fileBytes)) || quota.FileCount != 1 {
+		t.Fatalf("unexpected quota after upload: %+v", quota)
+	}
+
+	// Verify breadcrumbs & listing inside Q4
+	listRec := env.doJSON("user-a", http.MethodGet, "/api/items?parentId="+q4.ID, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing Q4, got %d", listRec.Code)
+	}
+	var listResp ListItemsResult
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Breadcrumbs) != 3 || listResp.Breadcrumbs[1].Name != "Projects" || listResp.Breadcrumbs[2].Name != "Q4" {
+		t.Fatalf("unexpected breadcrumbs: %+v", listResp.Breadcrumbs)
+	}
+	if len(listResp.Items) != 1 || listResp.Items[0].Name != "notes.txt" {
+		t.Fatalf("unexpected Q4 items: %+v", listResp.Items)
+	}
+
+	// Uploading another "notes.txt" auto-deduplicates to "notes (1).txt"
+	initDupRec := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"parentId": q4.ID,
+		"name":     "notes.txt",
+		"mimeType": "text/plain",
+		"size":     5,
+	})
+	var initDupResp UploadInitResult
+	_ = json.Unmarshal(initDupRec.Body.Bytes(), &initDupResp)
+	if initDupResp.Item.Name != "notes (1).txt" {
+		t.Fatalf("expected auto-deduplicated name 'notes (1).txt', got %q", initDupResp.Item.Name)
+	}
+
+	// User B isolation: User B must get 404 for User A's file download URL
+	isoRec := env.doJSON("user-b", http.MethodGet, "/api/files/"+initResp.Item.ID+"/download-url", nil)
+	if isoRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-user access, got %d", isoRec.Code)
+	}
+
+	// User A gets presigned download URL
+	dlRec := env.doJSON("user-a", http.MethodGet, "/api/files/"+initResp.Item.ID+"/download-url?disposition=inline", nil)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on download-url, got %d: %s", dlRec.Code, dlRec.Body.String())
+	}
+	var dlResp DownloadURLResult
+	_ = json.Unmarshal(dlRec.Body.Bytes(), &dlResp)
+	if !strings.Contains(dlResp.URL, "response-content-disposition=inline") {
+		t.Fatalf("expected inline disposition in presigned GET URL: %s", dlResp.URL)
+	}
+
+	// 3. Trash folder "Projects" -> hides nested Q4 and notes.txt, shows only "Projects" in Trash
+	trashRec := env.doJSON("user-a", http.MethodDelete, "/api/items/"+projects.ID, nil)
+	if trashRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on trash, got %d: %s", trashRec.Code, trashRec.Body.String())
+	}
+
+	trashListRec := env.doJSON("user-a", http.MethodGet, "/api/items?view=trash", nil)
+	var trashResp ListItemsResult
+	_ = json.Unmarshal(trashListRec.Body.Bytes(), &trashResp)
+	if len(trashResp.Items) != 1 || trashResp.Items[0].ID != projects.ID {
+		t.Fatalf("expected only top-level trashed folder Projects in Trash, got %+v", trashResp.Items)
+	}
+
+	// 4. Restore "Projects" -> subtree restored
+	restoreRec := env.doJSON("user-a", http.MethodPost, "/api/items/"+projects.ID+"/restore", nil)
+	if restoreRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on restore, got %d: %s", restoreRec.Code, restoreRec.Body.String())
+	}
+	afterRestoreList := env.doJSON("user-a", http.MethodGet, "/api/items?parentId="+q4.ID, nil)
+	var restoredQ4 ListItemsResult
+	_ = json.Unmarshal(afterRestoreList.Body.Bytes(), &restoredQ4)
+	if len(restoredQ4.Items) != 1 || restoredQ4.Items[0].Name != "notes.txt" {
+		t.Fatalf("expected notes.txt restored inside Q4, got %+v", restoredQ4.Items)
+	}
+
+	// 5. Permanently delete "Projects" -> deletes S3 object and frees quota back to 0
+	permRec := env.doJSON("user-a", http.MethodDelete, "/api/items/"+projects.ID+"/permanent", nil)
+	if permRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on permanent delete, got %d: %s", permRec.Code, permRec.Body.String())
+	}
+	quotaAfterRec := env.doJSON("user-a", http.MethodGet, "/api/storage/quota", nil)
+	var quotaAfter Quota
+	_ = json.Unmarshal(quotaAfterRec.Body.Bytes(), &quotaAfter)
+	if quotaAfter.UsedBytes != 0 || quotaAfter.FileCount != 0 {
+		t.Fatalf("expected quota freed to 0 after permanent delete, got %+v", quotaAfter)
+	}
+	if env.s3ObjectCount() != 0 {
+		t.Fatalf("expected S3 objects to be deleted, remaining: %d", env.s3ObjectCount())
+	}
+}
+
+func TestUploadQuotaAndSizeLimitsEnforced(t *testing.T) {
+	env := newMockDriveEnv(t, 100, 150) // max upload 100B, total quota 150B
+	defer env.Close()
+
+	tooLargeRec := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"name":     "big.bin",
+		"mimeType": "application/octet-stream",
+		"size":     101,
+	})
+	if tooLargeRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for file exceeding max upload size, got %d", tooLargeRec.Code)
+	}
+
+	// Upload 90 bytes -> ok
+	r1 := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"name":     "part1.bin",
+		"mimeType": "application/octet-stream",
+		"size":     90,
+	})
+	var u1 UploadInitResult
+	_ = json.Unmarshal(r1.Body.Bytes(), &u1)
+	putReq, _ := http.NewRequest(http.MethodPut, u1.UploadURL, bytes.NewReader(make([]byte, 90)))
+	putReq.Header.Set("Content-Type", "application/octet-stream")
+	resp, _ := env.server.Client().Do(putReq)
+	resp.Body.Close()
+	env.doJSON("user-a", http.MethodPost, "/api/files/"+u1.Item.ID+"/complete", nil)
+
+	// Attempting another 70 bytes (90 + 70 = 160 > 150 quota) -> 413 quota_exceeded
+	r2 := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"name":     "part2.bin",
+		"mimeType": "application/octet-stream",
+		"size":     70,
+	})
+	if r2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 quota_exceeded, got %d: %s", r2.Code, r2.Body.String())
+	}
+}
+
+// --- In-Memory DynamoDB + S3 Mock Server ---
+
+type mockDriveEnv struct {
+	t      *testing.T
+	server *httptest.Server
+	mux    *http.ServeMux
+
+	mu      sync.Mutex
+	table   map[string]map[string]awsclient.AttrValue // "PK|SK" -> item
+	objects map[string][]byte                         // "/bucket/key" -> bytes
+}
+
+func newMockDriveEnv(t *testing.T, maxUpload, quotaLimit int64) *mockDriveEnv {
+	t.Helper()
+	env := &mockDriveEnv{
+		t:       t,
+		table:   make(map[string]map[string]awsclient.AttrValue),
+		objects: make(map[string][]byte),
+	}
+	env.server = httptest.NewServer(http.HandlerFunc(env.serveAWS))
+
+	cfg := config.Config{
+		FrontendURL:        "http://localhost:3000",
+		AWSRegion:          "us-east-1",
+		AWSAccessKeyID:     "test",
+		AWSSecretAccessKey: "test",
+		S3BucketName:       "test-bucket",
+		S3Endpoint:         env.server.URL,
+		S3PublicEndpoint:   env.server.URL,
+		S3ForcePathStyle:   true,
+		DynamoDBTableName:  "test-table",
+		DynamoDBEndpoint:   env.server.URL,
+		MaxUploadBytes:     maxUpload,
+		DefaultQuotaBytes:  quotaLimit,
+	}
+
+	creds := awsclient.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}
+	s3Client := awsclient.NewS3Client(awsclient.S3Config{
+		Region:         cfg.AWSRegion,
+		Bucket:         cfg.S3BucketName,
+		Endpoint:       cfg.S3Endpoint,
+		PublicEndpoint: cfg.S3PublicEndpoint,
+		ForcePathStyle: true,
+		Credentials:    creds,
+	}, env.server.Client())
+	dynamoClient := awsclient.NewDynamoDBClient(awsclient.DynamoConfig{
+		Region:      cfg.AWSRegion,
+		TableName:   cfg.DynamoDBTableName,
+		Endpoint:    cfg.DynamoDBEndpoint,
+		Credentials: creds,
+	}, env.server.Client())
+
+	store := NewStore(dynamoClient)
+	svc := NewService(cfg, store, s3Client)
+	handler := NewHandler(cfg, svc)
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sub := r.Header.Get("X-Test-User")
+			if sub == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			ctx := auth.WithUser(r.Context(), &auth.User{
+				Sub:   sub,
+				Email: sub + "@example.com",
+			})
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	})
+
+	env.mux = mux
+	return env
+}
+
+// Actually, let's inject user cleanly by adding a test-overridable userExtractor on Handler!
+func (e *mockDriveEnv) Close() {
+	e.server.Close()
+}
+
+func (e *mockDriveEnv) s3ObjectCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.objects)
+}
+
+func (e *mockDriveEnv) createFolder(t *testing.T, userSub, parentID, name string) Item {
+	t.Helper()
+	rec := e.doJSON(userSub, http.MethodPost, "/api/folders", map[string]any{
+		"parentId": parentID,
+		"name":     name,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating folder %q, got %d: %s", name, rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Item Item `json:"item"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	return resp.Item
+}
+
+func (e *mockDriveEnv) doJSON(userSub, method, target string, body any) *httptest.ResponseRecorder {
+	var reader io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		reader = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, target, reader)
+	req.Header.Set("Origin", "http://localhost:3000")
+	req.Header.Set("X-Test-User", userSub)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	e.mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *mockDriveEnv) serveAWS(w http.ResponseWriter, r *http.Request) {
+	if target := r.Header.Get("X-Amz-Target"); strings.HasPrefix(target, "DynamoDB_20120810.") {
+		e.handleDynamo(w, r, strings.TrimPrefix(target, "DynamoDB_20120810."))
+		return
+	}
+	e.handleS3(w, r)
+}
+
+func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Path
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	switch r.Method {
+	case http.MethodPut:
+		data, _ := io.ReadAll(r.Body)
+		e.objects[key] = data
+		w.WriteHeader(http.StatusOK)
+	case http.MethodHead:
+		data, ok := e.objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+	case http.MethodDelete:
+		delete(e.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (e *mockDriveEnv) handleDynamo(w http.ResponseWriter, r *http.Request, action string) {
+	var body map[string]json.RawMessage
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	switch action {
+	case "PutItem":
+		var item map[string]awsclient.AttrValue
+		_ = json.Unmarshal(body["Item"], &item)
+		k := awsclient.GetS(item, "PK") + "|" + awsclient.GetS(item, "SK")
+		e.table[k] = item
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "GetItem":
+		var key map[string]awsclient.AttrValue
+		_ = json.Unmarshal(body["Key"], &key)
+		k := awsclient.GetS(key, "PK") + "|" + awsclient.GetS(key, "SK")
+		if item, ok := e.table[k]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{"Item": item})
+		} else {
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+
+	case "DeleteItem":
+		var key map[string]awsclient.AttrValue
+		_ = json.Unmarshal(body["Key"], &key)
+		k := awsclient.GetS(key, "PK") + "|" + awsclient.GetS(key, "SK")
+		delete(e.table, k)
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "Query":
+		var indexName string
+		_ = json.Unmarshal(body["IndexName"], &indexName)
+		var vals map[string]awsclient.AttrValue
+		_ = json.Unmarshal(body["ExpressionAttributeValues"], &vals)
+		var scanForward *bool
+		_ = json.Unmarshal(body["ScanIndexForward"], &scanForward)
+
+		pkVal := awsclient.GetS(vals, ":pk")
+		prefixVal := awsclient.GetS(vals, ":prefix")
+
+		pkField, skField := "PK", "SK"
+		if indexName == "GSI1" {
+			pkField, skField = "GSI1PK", "GSI1SK"
+		} else if indexName == "GSI2" {
+			pkField, skField = "GSI2PK", "GSI2SK"
+		}
+
+		var matched []map[string]awsclient.AttrValue
+		for _, item := range e.table {
+			if awsclient.GetS(item, pkField) != pkVal {
+				continue
+			}
+			if prefixVal != "" && !strings.HasPrefix(awsclient.GetS(item, skField), prefixVal) {
+				continue
+			}
+			matched = append(matched, item)
+		}
+		sort.Slice(matched, func(i, j int) bool {
+			si := awsclient.GetS(matched[i], skField)
+			sj := awsclient.GetS(matched[j], skField)
+			if scanForward != nil && !*scanForward {
+				return si > sj
+			}
+			return si < sj
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"Items": matched})
+	}
+}
+
+var _ = context.Background

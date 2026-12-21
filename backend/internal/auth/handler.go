@@ -326,6 +326,10 @@ func UserFromContext(ctx context.Context) (*User, bool) {
 	return user, ok
 }
 
+func WithUser(ctx context.Context, user *User) context.Context {
+	return context.WithValue(ctx, userContextKey{}, user)
+}
+
 func (h *Handler) authenticateRequest(r *http.Request) (*User, bool) {
 	if len(h.cfg.MissingCognitoIDPVars()) > 0 {
 		return nil, false
