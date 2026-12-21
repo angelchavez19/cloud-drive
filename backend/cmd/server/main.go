@@ -15,6 +15,7 @@ import (
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
 	"cloud-drive/backend/internal/drive"
+	"cloud-drive/backend/internal/thumbnail"
 )
 
 func main() {
@@ -51,7 +52,23 @@ func main() {
 	}, httpClient)
 	driveStore := drive.NewStore(dynamoClient)
 	driveService := drive.NewService(cfg, driveStore, s3Client)
+	driveService.SetThumbnailEligibility(func(mimeType, fileName string) bool {
+		return thumbnail.IsEligibleHint(mimeType, fileName) != thumbnail.KindNone
+	})
 	driveHandler := drive.NewHandler(cfg, driveService)
+
+	sqsClient := awsclient.NewSQSClient(awsclient.SQSConfig{
+		Region:      cfg.AWSRegion,
+		QueueURL:    cfg.SQSThumbnailQueueURL,
+		Credentials: awsCreds,
+	}, &http.Client{Timeout: 30 * time.Second})
+	thumbProcessor := thumbnail.NewProcessor(s3Client, driveStore, cfg.ThumbnailMaxSourceBytes, logger)
+	thumbWorker := thumbnail.NewWorker(sqsClient, thumbProcessor, logger)
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
+	if sqsClient.Enabled() {
+		go thumbWorker.Run(workerCtx)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -92,6 +109,7 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 
+	stopWorker()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
