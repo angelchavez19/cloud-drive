@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -108,6 +109,69 @@ func attrsToItem(attrs map[string]awsclient.AttrValue) Item {
 
 func (s *Store) PutItem(ctx context.Context, it Item) error {
 	return s.db.PutItem(ctx, itemToAttrs(it), "")
+}
+
+// ActivateUpload atomically transitions a pending file upload to ACTIVE without
+// clobbering thumbnail fields that the async SQS thumbnail worker may have written.
+func (s *Store) ActivateUpload(ctx context.Context, it Item, defaultThumbStatus string) error {
+	nameLower := strings.ToLower(it.Name)
+	expr := "SET #status = :status, #size = :size, updatedAt = :updatedAt, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk, GSI2PK = :gsi2pk, GSI2SK = :gsi2sk"
+	vals := map[string]awsclient.AttrValue{
+		":status":    awsclient.S(it.Status),
+		":size":      awsclient.N(it.Size),
+		":updatedAt": awsclient.S(it.UpdatedAt),
+		":gsi1pk":    awsclient.S(gsi1PK(it.OwnerSub, it.ParentID)),
+		":gsi1sk":    awsclient.S(gsi1SK(it.Status, it.Type, nameLower, it.ID)),
+		":gsi2pk":    awsclient.S(gsi2PK(it.OwnerSub, it.Status)),
+		":gsi2sk":    awsclient.S(gsi2SK(it.UpdatedAt, it.ID)),
+	}
+	if defaultThumbStatus != "" {
+		expr += ", thumbnailStatus = if_not_exists(thumbnailStatus, :thumbStatus)"
+		vals[":thumbStatus"] = awsclient.S(defaultThumbStatus)
+	}
+	expr += " REMOVE uploadId"
+
+	return s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
+		Key: map[string]awsclient.AttrValue{
+			"PK": awsclient.S(userPK(it.OwnerSub)),
+			"SK": awsclient.S(itemSK(it.ID)),
+		},
+		UpdateExpression:    expr,
+		ConditionExpression: "attribute_exists(PK)",
+		ExpressionAttributeNames: map[string]string{
+			"#status": "status",
+			"#size":   "size",
+		},
+		ExpressionAttributeValues: vals,
+	})
+}
+
+// UpdateThumbnail atomically updates only thumbnail attributes so the async SQS
+// worker never overwrites concurrent status/name/parent mutations on the item.
+func (s *Store) UpdateThumbnail(ctx context.Context, userSub, itemID, thumbKey, thumbStatus string) error {
+	vals := map[string]awsclient.AttrValue{
+		":ts": awsclient.S(thumbStatus),
+	}
+	expr := "SET thumbnailStatus = :ts REMOVE thumbnailKey"
+	if thumbKey != "" {
+		expr = "SET thumbnailStatus = :ts, thumbnailKey = :tk"
+		vals[":tk"] = awsclient.S(thumbKey)
+	}
+
+	err := s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
+		Key: map[string]awsclient.AttrValue{
+			"PK": awsclient.S(userPK(userSub)),
+			"SK": awsclient.S(itemSK(itemID)),
+		},
+		UpdateExpression:          expr,
+		ConditionExpression:       "attribute_exists(PK)",
+		ExpressionAttributeValues: vals,
+	})
+	if errors.Is(err, awsclient.ErrConditionalCheckFailed) {
+		// Item was deleted concurrently while thumbnail processing was in flight.
+		return nil
+	}
+	return err
 }
 
 func (s *Store) GetItem(ctx context.Context, userSub, itemID string) (Item, bool, error) {

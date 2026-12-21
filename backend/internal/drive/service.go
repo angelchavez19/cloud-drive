@@ -354,11 +354,12 @@ func (s *Service) CompleteFileUpload(ctx context.Context, userSub, itemID string
 
 	item.Size = actualSize
 	item.Status = StatusActive
+	defaultThumbStatus := s.initialThumbnailStatus(item.MimeType, item.Name, actualSize)
 	if item.ThumbnailStatus == "" {
-		item.ThumbnailStatus = s.initialThumbnailStatus(item.MimeType, item.Name, actualSize)
+		item.ThumbnailStatus = defaultThumbStatus
 	}
 	item.UpdatedAt = s.nowFunc().UTC().Format(time.RFC3339Nano)
-	if err := s.store.PutItem(ctx, item); err != nil {
+	if err := s.store.ActivateUpload(ctx, item, defaultThumbStatus); err != nil {
 		return Item{}, err
 	}
 	if err := s.store.AdjustQuota(ctx, userSub, actualSize, 1); err != nil {

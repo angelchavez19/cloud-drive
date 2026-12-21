@@ -547,12 +547,89 @@ func TestPasswordProtectedShareAndEmailCollaboratorRoles(t *testing.T) {
 	}
 }
 
+func TestConcurrentUploadActivationAndThumbnailUpdate(t *testing.T) {
+	env := newMockDriveEnv(t, 10*1024*1024, 50*1024*1024)
+	defer env.Close()
+	ctx := context.Background()
+
+	// Case A: SQS thumbnail worker finishes BEFORE upload completion activates the item.
+	itemA := Item{
+		ID:        "race-item-a",
+		OwnerSub:  "user-race",
+		ParentID:  RootFolderID,
+		Type:      ItemTypeFile,
+		Name:      "early-thumb.png",
+		NameLower: "early-thumb.png",
+		MimeType:  "image/png",
+		Size:      128,
+		Status:    StatusPending,
+		S3Key:     "users/user-race/race-item-a/early-thumb.png",
+		UploadID:  "mp-1",
+		CreatedAt: "2026-12-20T00:00:00Z",
+		UpdatedAt: "2026-12-20T00:00:00Z",
+	}
+	if err := env.store.PutItem(ctx, itemA); err != nil {
+		t.Fatalf("PutItem A: %v", err)
+	}
+	if err := env.store.UpdateThumbnail(ctx, "user-race", "race-item-a", "thumbnails/user-race/race-item-a.jpg", ThumbnailStatusReady); err != nil {
+		t.Fatalf("UpdateThumbnail A: %v", err)
+	}
+	itemA.Status = StatusActive
+	itemA.UploadID = ""
+	if err := env.store.ActivateUpload(ctx, itemA, ThumbnailStatusPending); err != nil {
+		t.Fatalf("ActivateUpload A: %v", err)
+	}
+	gotA, ok, err := env.store.GetItem(ctx, "user-race", "race-item-a")
+	if err != nil || !ok {
+		t.Fatalf("GetItem A: ok=%v err=%v", ok, err)
+	}
+	if gotA.Status != StatusActive || gotA.ThumbnailStatus != ThumbnailStatusReady || gotA.ThumbnailKey != "thumbnails/user-race/race-item-a.jpg" {
+		t.Fatalf("expected ACTIVE + READY preserved, got %+v", gotA)
+	}
+
+	// Case B: Upload completion activates item, then SQS thumbnail worker marks NONE.
+	itemB := Item{
+		ID:        "race-item-b",
+		OwnerSub:  "user-race",
+		ParentID:  RootFolderID,
+		Type:      ItemTypeFile,
+		Name:      "binary.bin",
+		NameLower: "binary.bin",
+		MimeType:  "application/octet-stream",
+		Size:      256,
+		Status:    StatusPending,
+		S3Key:     "users/user-race/race-item-b/binary.bin",
+		UploadID:  "mp-2",
+		CreatedAt: "2026-12-20T00:00:00Z",
+		UpdatedAt: "2026-12-20T00:00:00Z",
+	}
+	if err := env.store.PutItem(ctx, itemB); err != nil {
+		t.Fatalf("PutItem B: %v", err)
+	}
+	itemB.Status = StatusActive
+	itemB.UploadID = ""
+	if err := env.store.ActivateUpload(ctx, itemB, ThumbnailStatusNone); err != nil {
+		t.Fatalf("ActivateUpload B: %v", err)
+	}
+	if err := env.store.UpdateThumbnail(ctx, "user-race", "race-item-b", "", ThumbnailStatusNone); err != nil {
+		t.Fatalf("UpdateThumbnail B: %v", err)
+	}
+	gotB, ok, err := env.store.GetItem(ctx, "user-race", "race-item-b")
+	if err != nil || !ok {
+		t.Fatalf("GetItem B: ok=%v err=%v", ok, err)
+	}
+	if gotB.Status != StatusActive || gotB.ThumbnailStatus != ThumbnailStatusNone {
+		t.Fatalf("expected ACTIVE + NONE preserved, got %+v", gotB)
+	}
+}
+
 // --- In-Memory DynamoDB + S3 Mock Server ---
 
 type mockDriveEnv struct {
 	t      *testing.T
 	server *httptest.Server
 	mux    *http.ServeMux
+	store  *Store
 
 	mu         sync.Mutex
 	table      map[string]map[string]awsclient.AttrValue // "PK|SK" -> item
@@ -605,6 +682,7 @@ func newMockDriveEnv(t *testing.T, maxUpload, quotaLimit int64) *mockDriveEnv {
 	}, env.server.Client())
 
 	store := NewStore(dynamoClient)
+	env.store = store
 	svc := NewService(cfg, store, s3Client)
 	handler := NewHandler(cfg, svc)
 
@@ -804,6 +882,79 @@ func (e *mockDriveEnv) handleDynamo(w http.ResponseWriter, r *http.Request, acti
 		_ = json.Unmarshal(body["Key"], &key)
 		k := awsclient.GetS(key, "PK") + "|" + awsclient.GetS(key, "SK")
 		delete(e.table, k)
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "UpdateItem":
+		var key map[string]awsclient.AttrValue
+		_ = json.Unmarshal(body["Key"], &key)
+		var condExpr, updateExpr string
+		_ = json.Unmarshal(body["ConditionExpression"], &condExpr)
+		_ = json.Unmarshal(body["UpdateExpression"], &updateExpr)
+		var names map[string]string
+		_ = json.Unmarshal(body["ExpressionAttributeNames"], &names)
+		var vals map[string]awsclient.AttrValue
+		_ = json.Unmarshal(body["ExpressionAttributeValues"], &vals)
+
+		k := awsclient.GetS(key, "PK") + "|" + awsclient.GetS(key, "SK")
+		item, exists := e.table[k]
+		if !exists {
+			if strings.Contains(condExpr, "attribute_exists(PK)") {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"__type":  "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+					"message": "The conditional request failed",
+				})
+				return
+			}
+			item = make(map[string]awsclient.AttrValue)
+			for attrK, attrV := range key {
+				item[attrK] = attrV
+			}
+			e.table[k] = item
+		}
+
+		// Handle SET and REMOVE clauses for mock unit tests
+		setPart := updateExpr
+		removePart := ""
+		if idx := strings.Index(updateExpr, " REMOVE "); idx >= 0 {
+			setPart = updateExpr[:idx]
+			removePart = updateExpr[idx+len(" REMOVE "):]
+		}
+		if strings.HasPrefix(setPart, "SET ") {
+			for _, assign := range strings.Split(strings.TrimPrefix(setPart, "SET "), ",") {
+				lhs, rhs, ok := strings.Cut(strings.TrimSpace(assign), "=")
+				if !ok {
+					continue
+				}
+				attrName := strings.TrimSpace(lhs)
+				if mapped, found := names[attrName]; found {
+					attrName = mapped
+				}
+				rhs = strings.TrimSpace(rhs)
+				if strings.HasPrefix(rhs, "if_not_exists(") && strings.HasSuffix(rhs, ")") {
+					inner := strings.TrimSuffix(strings.TrimPrefix(rhs, "if_not_exists("), ")")
+					_, fallbackExpr, _ := strings.Cut(inner, ",")
+					if _, already := item[attrName]; !already {
+						if val, found := vals[strings.TrimSpace(fallbackExpr)]; found {
+							item[attrName] = val
+						}
+					}
+					continue
+				}
+				if val, found := vals[rhs]; found {
+					item[attrName] = val
+				}
+			}
+		}
+		if removePart != "" {
+			for _, attr := range strings.Split(removePart, ",") {
+				attrName := strings.TrimSpace(attr)
+				if mapped, found := names[attrName]; found {
+					attrName = mapped
+				}
+				delete(item, attrName)
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{})
 
 	case "Query":

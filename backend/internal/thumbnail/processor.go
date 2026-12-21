@@ -178,15 +178,9 @@ func (p *Processor) ProcessS3Key(ctx context.Context, s3Key string) error {
 }
 
 func (p *Processor) markStatus(ctx context.Context, item drive.Item, thumbKey, status string) error {
-	// Re-read the latest item state right before saving so we never overwrite a
-	// concurrent PENDING -> ACTIVE transition or rename performed by the API handler.
-	latest, found, err := p.store.GetItem(ctx, item.OwnerSub, item.ID)
-	if err != nil || !found {
-		return err
-	}
-	latest.ThumbnailKey = thumbKey
-	latest.ThumbnailStatus = status
-	return p.store.PutItem(ctx, latest)
+	// Atomically update only thumbnail attributes so we never overwrite a
+	// concurrent PENDING -> ACTIVE transition, rename, or move in DynamoDB.
+	return p.store.UpdateThumbnail(ctx, item.OwnerSub, item.ID, thumbKey, status)
 }
 
 // Worker continuously long-polls SQS for S3 upload notifications and runs Processor.

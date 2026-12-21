@@ -50,6 +50,32 @@ func TestProcessorEndToEndSQSEventGeneratesThumbnailAndSkipsUnsupported(t *testi
 				} else {
 					_ = json.NewEncoder(w).Encode(map[string]any{})
 				}
+			case "UpdateItem":
+				var key map[string]awsclient.AttrValue
+				_ = json.Unmarshal(body["Key"], &key)
+				var updateExpr string
+				_ = json.Unmarshal(body["UpdateExpression"], &updateExpr)
+				var vals map[string]awsclient.AttrValue
+				_ = json.Unmarshal(body["ExpressionAttributeValues"], &vals)
+				k := awsclient.GetS(key, "PK") + "|" + awsclient.GetS(key, "SK")
+				it, ok := ddbItems[k]
+				if !ok {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"__type":  "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+						"message": "not found",
+					})
+					return
+				}
+				if ts, exists := vals[":ts"]; exists {
+					it["thumbnailStatus"] = ts
+				}
+				if tk, exists := vals[":tk"]; exists {
+					it["thumbnailKey"] = tk
+				} else if strings.Contains(updateExpr, "REMOVE thumbnailKey") {
+					delete(it, "thumbnailKey")
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{})
 			}
 			return
 		}
