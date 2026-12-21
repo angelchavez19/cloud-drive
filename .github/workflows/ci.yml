@@ -38,7 +38,7 @@ jobs:
       - name: Biome check
         run: pnpm --filter web check
       - name: Web typecheck
-        run: pnpm --filter web exec tsc --noEmit
+        run: pnpm --filter web typecheck
       - name: CDK tests
         run: pnpm --filter ./aws/cloud-drive test
       - name: CDK TypeScript build
