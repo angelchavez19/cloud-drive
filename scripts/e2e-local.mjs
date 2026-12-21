@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { rmSync } from "node:fs";
-import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import zlib from "node:zlib";
 import { parseEnvFile, ROOT_DIR } from "./lib/env.mjs";
+import { startMockCognitoServer } from "./lib/mock-cognito.mjs";
 import { setupStorageLocal } from "./setup-storage-local.mjs";
 
 const FRONTEND_ORIGIN = "http://localhost:3000";
@@ -104,282 +104,6 @@ class CookieJar {
     }
     return { status: res.status, headers: res.headers, text, json };
   }
-}
-
-/**
- * Local Cognito-compatible IDP + OAuth2 + RS256 JWKS server used when LocalStack
- * Community Edition does not include Cognito IDP.
- */
-async function startMockCognitoServer() {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
-    modulusLength: 2048,
-  });
-  const pubJwk = publicKey.export({ format: "jwk" });
-  const kid = "local-e2e-rsa-1";
-  const poolId = "us-east-1_localE2E";
-  const clientId = "local-e2e-client-id";
-
-  const usersByEmail = new Map();
-  const usersBySub = new Map();
-  const refreshTokens = new Map();
-  const accessTokens = new Map();
-
-  let baseUrl = "";
-
-  function signJwt(payload) {
-    const header = { alg: "RS256", kid, typ: "JWT" };
-    const enc = (obj) =>
-      Buffer.from(JSON.stringify(obj)).toString("base64url");
-    const signingInput = `${enc(header)}.${enc(payload)}`;
-    const sig = crypto
-      .sign("RSA-SHA256", Buffer.from(signingInput), privateKey)
-      .toString("base64url");
-    return `${signingInput}.${sig}`;
-  }
-
-  function issueTokens(user) {
-    const now = Math.floor(Date.now() / 1000);
-    const idToken = signJwt({
-      sub: user.sub,
-      email: user.email,
-      email_verified: user.emailVerified,
-      name: user.name,
-      "cognito:username": user.username,
-      aud: clientId,
-      iss: `${baseUrl}/${poolId}`,
-      token_use: "id",
-      auth_time: now,
-      iat: now,
-      exp: now + 3600,
-    });
-    const accessToken = `access_${crypto.randomBytes(16).toString("hex")}`;
-    const refreshToken = `refresh_${crypto.randomBytes(16).toString("hex")}`;
-    accessTokens.set(accessToken, user.email);
-    refreshTokens.set(refreshToken, user.email);
-    return {
-      IdToken: idToken,
-      AccessToken: accessToken,
-      RefreshToken: refreshToken,
-      ExpiresIn: 3600,
-      TokenType: "Bearer",
-    };
-  }
-
-  function cognitoErr(res, status, type, message) {
-    res.writeHead(status, {
-      "Content-Type": "application/x-amz-json-1.1",
-      "X-Amzn-Errortype": type,
-    });
-    res.end(JSON.stringify({ __type: type, message }));
-  }
-
-  const server = http.createServer((req, res) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const url = new URL(req.url || "/", baseUrl || "http://127.0.0.1");
-
-      if (req.method === "GET" && url.pathname === `/${poolId}/.well-known/jwks.json`) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            keys: [
-              {
-                kty: "RSA",
-                kid,
-                use: "sig",
-                alg: "RS256",
-                n: pubJwk.n,
-                e: pubJwk.e,
-              },
-            ],
-          }),
-        );
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/oauth2/token") {
-        const params = new URLSearchParams(rawBody);
-        const grantType = params.get("grant_type");
-        if (grantType === "refresh_token") {
-          const rt = params.get("refresh_token") || "";
-          const email = refreshTokens.get(rt);
-          const user = email ? usersByEmail.get(email) : null;
-          if (!user) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "invalid_grant" }));
-            return;
-          }
-          const tokens = issueTokens(user);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              id_token: tokens.IdToken,
-              access_token: tokens.AccessToken,
-              refresh_token: tokens.RefreshToken,
-              expires_in: tokens.ExpiresIn,
-              token_type: tokens.TokenType,
-            }),
-          );
-          return;
-        }
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "unsupported_grant_type" }));
-        return;
-      }
-
-      const target = String(req.headers["x-amz-target"] || "");
-      const action = target.replace("AWSCognitoIdentityProviderService.", "");
-      const body = rawBody ? JSON.parse(rawBody) : {};
-
-      switch (action) {
-        case "SignUp": {
-          const email = String(body.Username || "").toLowerCase().trim();
-          if (usersByEmail.has(email)) {
-            return cognitoErr(res, 400, "UsernameExistsException", "User already exists");
-          }
-          const attrs = body.UserAttributes || [];
-          const nameAttr = attrs.find((a) => a.Name === "name")?.Value || "";
-          const user = {
-            sub: crypto.randomUUID(),
-            username: email,
-            email,
-            name: nameAttr,
-            password: String(body.Password || ""),
-            confirmed: false,
-            emailVerified: false,
-          };
-          usersByEmail.set(email, user);
-          usersBySub.set(user.sub, user);
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end(JSON.stringify({ UserConfirmed: false, UserSub: user.sub }));
-          return;
-        }
-
-        case "AdminConfirmSignUp": {
-          const email = String(body.Username || "").toLowerCase().trim();
-          const user = usersByEmail.get(email);
-          if (!user) {
-            return cognitoErr(res, 400, "UserNotFoundException", "User not found");
-          }
-          user.confirmed = true;
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end("{}");
-          return;
-        }
-
-        case "AdminUpdateUserAttributes": {
-          const email = String(body.Username || "").toLowerCase().trim();
-          const user = usersByEmail.get(email);
-          if (!user) {
-            return cognitoErr(res, 400, "UserNotFoundException", "User not found");
-          }
-          for (const attr of body.UserAttributes || []) {
-            if (attr.Name === "email_verified") {
-              user.emailVerified = String(attr.Value).toLowerCase() === "true";
-            } else if (attr.Name === "name") {
-              user.name = String(attr.Value);
-            }
-          }
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end("{}");
-          return;
-        }
-
-        case "ListUsers": {
-          const filter = String(body.Filter || "");
-          const match = filter.match(/email\s*=\s*"([^"]+)"/i);
-          const email = match ? match[1].toLowerCase() : "";
-          const user = email ? usersByEmail.get(email) : null;
-          const users = user
-            ? [
-                {
-                  Username: user.username,
-                  UserStatus: user.confirmed ? "CONFIRMED" : "UNCONFIRMED",
-                  Enabled: true,
-                  Attributes: [
-                    { Name: "sub", Value: user.sub },
-                    { Name: "email", Value: user.email },
-                    { Name: "email_verified", Value: user.emailVerified ? "true" : "false" },
-                    ...(user.name ? [{ Name: "name", Value: user.name }] : []),
-                  ],
-                },
-              ]
-            : [];
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end(JSON.stringify({ Users: users }));
-          return;
-        }
-
-        case "InitiateAuth": {
-          const email = String(body.AuthParameters?.USERNAME || "").toLowerCase().trim();
-          const password = String(body.AuthParameters?.PASSWORD || "");
-          const user = usersByEmail.get(email);
-          if (!user || user.password !== password) {
-            return cognitoErr(res, 400, "NotAuthorizedException", "Incorrect username or password.");
-          }
-          if (!user.confirmed) {
-            return cognitoErr(res, 400, "UserNotConfirmedException", "User is not confirmed.");
-          }
-          const tokens = issueTokens(user);
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end(JSON.stringify({ AuthenticationResult: tokens }));
-          return;
-        }
-
-        case "ChangePassword": {
-          const email = accessTokens.get(String(body.AccessToken || ""));
-          const user = email ? usersByEmail.get(email) : null;
-          if (!user) {
-            return cognitoErr(res, 400, "NotAuthorizedException", "Invalid access token");
-          }
-          if (user.password !== String(body.PreviousPassword || "")) {
-            return cognitoErr(res, 400, "NotAuthorizedException", "Incorrect current password");
-          }
-          user.password = String(body.ProposedPassword || "");
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end("{}");
-          return;
-        }
-
-        case "GlobalSignOut": {
-          const token = String(body.AccessToken || "");
-          const email = accessTokens.get(token);
-          if (email) {
-            accessTokens.delete(token);
-            for (const [rt, rtEmail] of refreshTokens.entries()) {
-              if (rtEmail === email) refreshTokens.delete(rt);
-            }
-          }
-          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
-          res.end("{}");
-          return;
-        }
-
-        default:
-          return cognitoErr(res, 400, "InvalidParameterException", `Unsupported action: ${action}`);
-      }
-    });
-  });
-
-  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-  const addr = server.address();
-  baseUrl = `http://127.0.0.1:${addr.port}`;
-
-  return {
-    endpoint: baseUrl,
-    domain: baseUrl,
-    poolId,
-    clientId,
-    close: () =>
-      new Promise((resolveClose) => {
-        if (typeof server.closeAllConnections === "function") {
-          server.closeAllConnections();
-        }
-        server.close(() => resolveClose());
-      }),
-  };
 }
 
 /**
@@ -1087,6 +811,131 @@ async function main() {
     assert.equal(bobEmptyShared.json.items.length, 0);
     logPass("Revoked Bob collaborator access and verified 404 + empty shared-with-me");
 
+    // --- Suite 7b: Folder Sharing by Email (Inherited Subtree Access) ---
+    logStep("Suite 7b: Folder Sharing by Email (Inherited Subtree Access & Scoped Breadcrumbs)");
+
+    const nestedSpecContent = Buffer.from("Shared folder spec content", "utf8");
+    const nestedSpec = await uploadSingleFile(alice, {
+      parentId: q4Id,
+      name: "shared-spec.txt",
+      mimeType: "text/plain",
+      data: nestedSpecContent,
+    });
+
+    const grantFolderViewer = await alice.request(`/api/items/${archiveId}/collaborators`, {
+      method: "POST",
+      body: { email: bobEmail, role: "viewer" },
+    });
+    assert.equal(grantFolderViewer.status, 201, `share folder failed: ${grantFolderViewer.text}`);
+
+    const bobSharedFolders = await bob.request("/api/shared-with-me");
+    assert.equal(bobSharedFolders.status, 200);
+    assert.equal(bobSharedFolders.json.items.length, 1);
+    assert.equal(bobSharedFolders.json.items[0].item.type, "FOLDER");
+    assert.equal(bobSharedFolders.json.items[0].item.id, archiveId);
+
+    const bobBrowseSub = await bob.request(
+      `/api/shared/${encodeURIComponent(aliceSub)}/${q4Id}/items`,
+    );
+    assert.equal(bobBrowseSub.status, 200, `browse shared subfolder failed: ${bobBrowseSub.text}`);
+    assert.deepEqual(
+      bobBrowseSub.json.breadcrumbs.map((b) => b.name),
+      ["Archive", "Q4-Final"],
+    );
+    assert.equal(bobBrowseSub.json.items.length, 1);
+    assert.equal(bobBrowseSub.json.items[0].id, nestedSpec.id);
+
+    const bobSubDl = await bob.request(
+      `/api/shared/${encodeURIComponent(aliceSub)}/${nestedSpec.id}/download-url`,
+    );
+    assert.equal(bobSubDl.status, 200);
+    const bobSubBytes = Buffer.from(await (await fetch(bobSubDl.json.url)).arrayBuffer());
+    assert.deepEqual(bobSubBytes, nestedSpecContent);
+
+    const bobSubDeny = await bob.request(
+      `/api/shared/${encodeURIComponent(aliceSub)}/${nestedSpec.id}`,
+      { method: "PATCH", body: { name: "denied.txt" } },
+    );
+    assert.equal(bobSubDeny.status, 403);
+
+    const grantFolderEditor = await alice.request(`/api/items/${archiveId}/collaborators`, {
+      method: "POST",
+      body: { email: bobEmail, role: "editor" },
+    });
+    assert.equal(grantFolderEditor.status, 201);
+
+    const bobSubRename = await bob.request(
+      `/api/shared/${encodeURIComponent(aliceSub)}/${nestedSpec.id}`,
+      { method: "PATCH", body: { name: "shared-spec-v2.txt" } },
+    );
+    assert.equal(bobSubRename.status, 200, `shared folder editor rename failed: ${bobSubRename.text}`);
+
+    const revokeFolder = await alice.request(
+      `/api/items/${archiveId}/collaborators/${encodeURIComponent(bobEmail)}`,
+      { method: "DELETE" },
+    );
+    assert.equal(revokeFolder.status, 200);
+    const bobSubAfterRevoke = await bob.request(
+      `/api/shared/${encodeURIComponent(aliceSub)}/${q4Id}/items`,
+    );
+    assert.equal(bobSubAfterRevoke.status, 404);
+    logPass("Verified folder sharing, scoped breadcrumbs, viewer/editor inheritance, and revocation");
+
+    // --- Suite 7c: S3 Versioning & File Version History ---
+    logStep("Suite 7c: S3 File Versioning (Upload v2, List, Download v1, Restore v1)");
+
+    const v2Content = Buffer.from("Version 2 updated text with extra length for quota delta!", "utf8");
+    const v2Init = await alice.request(`/api/files/${noteItem.id}/versions/upload-url`, {
+      method: "POST",
+      body: { mimeType: "text/plain", size: v2Content.length },
+    });
+    assert.equal(v2Init.status, 201, `version upload-url failed: ${v2Init.text}`);
+    const v2Put = await fetch(v2Init.json.uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "text/plain" },
+      body: v2Content,
+    });
+    assert.equal(v2Put.status, 200, `S3 PUT v2 failed: ${v2Put.status}`);
+    const v2Complete = await alice.request(`/api/files/${noteItem.id}/versions/complete`, {
+      method: "POST",
+      body: { mimeType: "text/plain" },
+    });
+    assert.equal(v2Complete.status, 200, `version complete failed: ${v2Complete.text}`);
+
+    const versionsRes = await alice.request(`/api/files/${noteItem.id}/versions`);
+    assert.equal(versionsRes.status, 200, `list versions failed: ${versionsRes.text}`);
+    assert.equal(versionsRes.json.versions.length, 2, `expected 2 S3 versions, got ${versionsRes.text}`);
+    assert.equal(versionsRes.json.versions[0].isLatest, true);
+    assert.equal(versionsRes.json.versions[0].size, v2Content.length);
+    const v1VersionId = versionsRes.json.versions[1].versionId;
+
+    const dlV1 = await alice.request(
+      `/api/files/${noteItem.id}/versions/${encodeURIComponent(v1VersionId)}/download-url`,
+    );
+    assert.equal(dlV1.status, 200, `download v1 failed: ${dlV1.text}`);
+    const gotV1Bytes = Buffer.from(await (await fetch(dlV1.json.url)).arrayBuffer());
+    assert.deepEqual(gotV1Bytes, noteContent);
+
+    const restoreV1 = await alice.request(
+      `/api/files/${noteItem.id}/versions/${encodeURIComponent(v1VersionId)}/restore`,
+      { method: "POST" },
+    );
+    assert.equal(restoreV1.status, 200, `restore v1 failed: ${restoreV1.text}`);
+
+    const versionsAfterRestore = await alice.request(`/api/files/${noteItem.id}/versions`);
+    assert.equal(versionsAfterRestore.status, 200);
+    assert.equal(versionsAfterRestore.json.versions.length, 3);
+    assert.equal(versionsAfterRestore.json.versions[0].isLatest, true);
+    assert.equal(versionsAfterRestore.json.versions[0].size, noteContent.length);
+
+    const latestAfterRestore = await alice.request(`/api/files/${noteItem.id}/download-url`);
+    assert.equal(latestAfterRestore.status, 200);
+    const gotRestoredBytes = Buffer.from(
+      await (await fetch(latestAfterRestore.json.url)).arrayBuffer(),
+    );
+    assert.deepEqual(gotRestoredBytes, noteContent);
+    logPass("Verified S3 Versioning: uploaded v2, listed 2 versions, downloaded v1, restored v1 as v3");
+
     // --- Suite 8: Trash, Restore, Empty Trash & Quota Cleanup ---
     logStep("Suite 8: Trash, Restore, Empty Trash & Quota/S3 Cleanup");
 
@@ -1144,7 +993,7 @@ async function main() {
     assert.equal(replayRefresh.status, 401, "expected revoked refresh token to be rejected after GlobalSignOut");
     logPass("Logged out cleanly (302), cleared session cookies, and verified GlobalSignOut revoked refresh token");
 
-    console.log("\n[e2e] ✅ ALL 9 LIVE LOCALSTACK E2E SUITES PASSED!");
+    console.log("\n[e2e] ✅ ALL 11 LIVE LOCALSTACK E2E SUITES PASSED!");
   } catch (err) {
     console.error("\n[e2e] ❌ E2E FAILED:", err);
     if (backendLogs.length > 0) {
