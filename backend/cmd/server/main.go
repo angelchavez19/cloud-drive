@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +18,11 @@ import (
 )
 
 func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
 	cfg := config.Load()
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
@@ -56,23 +61,30 @@ func main() {
 	authHandler.RegisterRoutes(mux)
 	driveHandler.RegisterRoutes(mux, authHandler.RequireAuth)
 
+	handler := withRequestLogging(logger,
+		withSecurityHeaders(cfg.CookieSecure,
+			withCORS(cfg.FrontendURL, mux),
+		),
+	)
+
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           withCORS(cfg.FrontendURL, mux),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	if missing := cfg.MissingCognitoVars(); len(missing) > 0 {
-		log.Printf("Warning: Cognito env vars not set yet: %v (copy backend/.env.example to backend/.env)", missing)
+		logger.Warn("Cognito env vars not set yet", "missing", missing)
 	}
 	if missing := cfg.MissingStorageVars(); len(missing) > 0 {
-		log.Printf("Warning: Drive storage env vars not set yet: %v (run 'pnpm setup' or 'pnpm storage:local')", missing)
+		logger.Warn("Drive storage env vars not set yet", "missing", missing)
 	}
 
 	go func() {
-		log.Printf("CloudDrive Go backend listening on http://localhost:%s (frontend: %s)", cfg.Port, cfg.FrontendURL)
+		logger.Info("CloudDrive Go backend listening", "addr", "http://localhost:"+cfg.Port, "frontend", cfg.FrontendURL)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("server failed: %v", err)
+			logger.Error("server failed", "error", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -83,7 +95,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
-		log.Printf("graceful shutdown failed: %v", err)
+		logger.Error("graceful shutdown failed", "error", err)
 	}
 }
 
@@ -104,5 +116,42 @@ func withCORS(allowedOrigin string, next http.Handler) http.Handler {
 		}
 
 		next.ServeHTTP(w, r)
+	})
+}
+
+func withSecurityHeaders(hsts bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if hsts {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func withRequestLogging(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		logger.Info("http_request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 	})
 }
