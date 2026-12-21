@@ -70,6 +70,15 @@ func itemToAttrs(it Item) map[string]awsclient.AttrValue {
 	if it.S3Key != "" {
 		attrs["s3Key"] = awsclient.S(it.S3Key)
 	}
+	if it.UploadID != "" {
+		attrs["uploadId"] = awsclient.S(it.UploadID)
+	}
+	if it.ThumbnailKey != "" {
+		attrs["thumbnailKey"] = awsclient.S(it.ThumbnailKey)
+	}
+	if it.ThumbnailStatus != "" {
+		attrs["thumbnailStatus"] = awsclient.S(it.ThumbnailStatus)
+	}
 	if it.TrashedAt != "" {
 		attrs["trashedAt"] = awsclient.S(it.TrashedAt)
 	}
@@ -78,19 +87,22 @@ func itemToAttrs(it Item) map[string]awsclient.AttrValue {
 
 func attrsToItem(attrs map[string]awsclient.AttrValue) Item {
 	return Item{
-		ID:        awsclient.GetS(attrs, "itemId"),
-		OwnerSub:  awsclient.GetS(attrs, "ownerSub"),
-		ParentID:  awsclient.GetS(attrs, "parentId"),
-		Type:      awsclient.GetS(attrs, "type"),
-		Name:      awsclient.GetS(attrs, "name"),
-		NameLower: awsclient.GetS(attrs, "nameLower"),
-		MimeType:  awsclient.GetS(attrs, "mimeType"),
-		Size:      awsclient.GetN(attrs, "size"),
-		Status:    awsclient.GetS(attrs, "status"),
-		S3Key:     awsclient.GetS(attrs, "s3Key"),
-		CreatedAt: awsclient.GetS(attrs, "createdAt"),
-		UpdatedAt: awsclient.GetS(attrs, "updatedAt"),
-		TrashedAt: awsclient.GetS(attrs, "trashedAt"),
+		ID:              awsclient.GetS(attrs, "itemId"),
+		OwnerSub:        awsclient.GetS(attrs, "ownerSub"),
+		ParentID:        awsclient.GetS(attrs, "parentId"),
+		Type:            awsclient.GetS(attrs, "type"),
+		Name:            awsclient.GetS(attrs, "name"),
+		NameLower:       awsclient.GetS(attrs, "nameLower"),
+		MimeType:        awsclient.GetS(attrs, "mimeType"),
+		Size:            awsclient.GetN(attrs, "size"),
+		Status:          awsclient.GetS(attrs, "status"),
+		S3Key:           awsclient.GetS(attrs, "s3Key"),
+		UploadID:        awsclient.GetS(attrs, "uploadId"),
+		ThumbnailKey:    awsclient.GetS(attrs, "thumbnailKey"),
+		ThumbnailStatus: awsclient.GetS(attrs, "thumbnailStatus"),
+		CreatedAt:       awsclient.GetS(attrs, "createdAt"),
+		UpdatedAt:       awsclient.GetS(attrs, "updatedAt"),
+		TrashedAt:       awsclient.GetS(attrs, "trashedAt"),
 	}
 }
 

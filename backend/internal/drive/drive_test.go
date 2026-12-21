@@ -3,7 +3,11 @@ package drive
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -296,6 +300,132 @@ func TestPublicShareLinkCreateAccessRevokeAndTrashInvalidation(t *testing.T) {
 	}
 }
 
+func TestMultipartUploadCompleteAndAbortFlows(t *testing.T) {
+	// Configure 100 MB max upload, 200 MB quota
+	env := newMockDriveEnv(t, 100*1024*1024, 200*1024*1024)
+	defer env.Close()
+
+	// 1. Init multipart upload for a 12 MiB file (2 parts: 8 MiB + 4 MiB)
+	const (
+		part1Size = 8 * 1024 * 1024
+		part2Size = 4 * 1024 * 1024
+		totalSize = part1Size + part2Size
+	)
+	initRec := env.doJSON("user-a", http.MethodPost, "/api/files/multipart/init", map[string]any{
+		"parentId": RootFolderID,
+		"name":     "dataset.tar.gz",
+		"mimeType": "application/gzip",
+		"size":     totalSize,
+	})
+	if initRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on multipart init, got %d: %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp MultipartInitResult
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	if initResp.TotalParts != 2 || initResp.PartSize != 8*1024*1024 {
+		t.Fatalf("unexpected multipart plan: %+v", initResp)
+	}
+
+	// 2. Request presigned URLs for parts 1 and 2 in a single batch
+	urlsRec := env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/multipart/part-urls", map[string]any{
+		"parts": []MultipartPartRequest{
+			{PartNumber: 1, Size: part1Size},
+			{PartNumber: 2, Size: part2Size},
+		},
+	})
+	if urlsRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 getting part URLs, got %d: %s", urlsRec.Code, urlsRec.Body.String())
+	}
+	var urlsResp struct {
+		Parts []MultipartPartURL `json:"parts"`
+	}
+	_ = json.Unmarshal(urlsRec.Body.Bytes(), &urlsResp)
+	if len(urlsResp.Parts) != 2 {
+		t.Fatalf("expected 2 presigned part URLs, got %d", len(urlsResp.Parts))
+	}
+
+	// 3. Upload both parts out-of-order (part 2 then part 1) directly to presigned S3 URLs
+	chunk1 := bytes.Repeat([]byte("A"), part1Size)
+	chunk2 := bytes.Repeat([]byte("B"), part2Size)
+	chunks := map[int][]byte{1: chunk1, 2: chunk2}
+	var completed []awsclient.CompletedPart
+	for i := len(urlsResp.Parts) - 1; i >= 0; i-- {
+		p := urlsResp.Parts[i]
+		req, err := http.NewRequest(http.MethodPut, p.UploadURL, bytes.NewReader(chunks[p.PartNumber]))
+		if err != nil {
+			t.Fatalf("creating part %d PUT: %v", p.PartNumber, err)
+		}
+		resp, err := env.server.Client().Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("uploading part %d failed: err=%v resp=%v", p.PartNumber, err, resp)
+		}
+		etag := resp.Header.Get("ETag")
+		resp.Body.Close()
+		if etag == "" {
+			t.Fatalf("expected ETag header on part %d upload", p.PartNumber)
+		}
+		completed = append(completed, awsclient.CompletedPart{
+			PartNumber: p.PartNumber,
+			ETag:       etag,
+		})
+	}
+
+	// User B cannot complete User A's multipart upload
+	badComplete := env.doJSON("user-b", http.MethodPost, "/api/files/"+initResp.Item.ID+"/multipart/complete", map[string]any{
+		"parts": completed,
+	})
+	if badComplete.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when another user tries to complete upload, got %d", badComplete.Code)
+	}
+
+	// 4. Complete multipart upload -> S3 assembles object, HeadObject verifies 12 MiB, quota updated
+	compRec := env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/multipart/complete", map[string]any{
+		"parts": completed,
+	})
+	if compRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on multipart complete, got %d: %s", compRec.Code, compRec.Body.String())
+	}
+	var compResp struct {
+		Item Item `json:"item"`
+	}
+	_ = json.Unmarshal(compRec.Body.Bytes(), &compResp)
+	if compResp.Item.Status != StatusActive || compResp.Item.Size != totalSize {
+		t.Fatalf("unexpected completed item: %+v", compResp.Item)
+	}
+
+	quotaRec := env.doJSON("user-a", http.MethodGet, "/api/storage/quota", nil)
+	var quota Quota
+	_ = json.Unmarshal(quotaRec.Body.Bytes(), &quota)
+	if quota.UsedBytes != totalSize || quota.FileCount != 1 {
+		t.Fatalf("unexpected quota after multipart upload: %+v", quota)
+	}
+
+	// 5. Start another multipart upload and abort it -> cleans up S3 multipart & DynamoDB PENDING item
+	abortInitRec := env.doJSON("user-a", http.MethodPost, "/api/files/multipart/init", map[string]any{
+		"parentId": RootFolderID,
+		"name":     "cancelled.iso",
+		"mimeType": "application/octet-stream",
+		"size":     part1Size,
+	})
+	var abortInit MultipartInitResult
+	_ = json.Unmarshal(abortInitRec.Body.Bytes(), &abortInit)
+
+	abortRec := env.doJSON("user-a", http.MethodPost, "/api/files/"+abortInit.Item.ID+"/multipart/abort", nil)
+	if abortRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 aborting multipart upload, got %d: %s", abortRec.Code, abortRec.Body.String())
+	}
+	if env.activeMultipartCount() != 0 {
+		t.Fatalf("expected 0 active multipart uploads after abort, got %d", env.activeMultipartCount())
+	}
+	// Quota remains unchanged
+	quotaRec2 := env.doJSON("user-a", http.MethodGet, "/api/storage/quota", nil)
+	var quota2 Quota
+	_ = json.Unmarshal(quotaRec2.Body.Bytes(), &quota2)
+	if quota2.UsedBytes != totalSize || quota2.FileCount != 1 {
+		t.Fatalf("expected quota unchanged after abort, got %+v", quota2)
+	}
+}
+
 // --- In-Memory DynamoDB + S3 Mock Server ---
 
 type mockDriveEnv struct {
@@ -303,33 +433,38 @@ type mockDriveEnv struct {
 	server *httptest.Server
 	mux    *http.ServeMux
 
-	mu      sync.Mutex
-	table   map[string]map[string]awsclient.AttrValue // "PK|SK" -> item
-	objects map[string][]byte                         // "/bucket/key" -> bytes
+	mu         sync.Mutex
+	table      map[string]map[string]awsclient.AttrValue // "PK|SK" -> item
+	objects    map[string][]byte                         // "/bucket/key" -> bytes
+	multiparts map[string]map[int][]byte                 // uploadID -> partNumber -> bytes
+	nextMPID   int
 }
 
 func newMockDriveEnv(t *testing.T, maxUpload, quotaLimit int64) *mockDriveEnv {
 	t.Helper()
 	env := &mockDriveEnv{
-		t:       t,
-		table:   make(map[string]map[string]awsclient.AttrValue),
-		objects: make(map[string][]byte),
+		t:          t,
+		table:      make(map[string]map[string]awsclient.AttrValue),
+		objects:    make(map[string][]byte),
+		multiparts: make(map[string]map[int][]byte),
 	}
 	env.server = httptest.NewServer(http.HandlerFunc(env.serveAWS))
 
 	cfg := config.Config{
-		FrontendURL:        "http://localhost:3000",
-		AWSRegion:          "us-east-1",
-		AWSAccessKeyID:     "test",
-		AWSSecretAccessKey: "test",
-		S3BucketName:       "test-bucket",
-		S3Endpoint:         env.server.URL,
-		S3PublicEndpoint:   env.server.URL,
-		S3ForcePathStyle:   true,
-		DynamoDBTableName:  "test-table",
-		DynamoDBEndpoint:   env.server.URL,
-		MaxUploadBytes:     maxUpload,
-		DefaultQuotaBytes:  quotaLimit,
+		FrontendURL:             "http://localhost:3000",
+		AWSRegion:               "us-east-1",
+		AWSAccessKeyID:          "test",
+		AWSSecretAccessKey:      "test",
+		S3BucketName:            "test-bucket",
+		S3Endpoint:              env.server.URL,
+		S3PublicEndpoint:        env.server.URL,
+		S3ForcePathStyle:        true,
+		DynamoDBTableName:       "test-table",
+		DynamoDBEndpoint:        env.server.URL,
+		MaxUploadBytes:          maxUpload,
+		DefaultQuotaBytes:       quotaLimit,
+		MultipartThresholdBytes: 20 * 1024 * 1024,
+		MultipartPartSizeBytes:  8 * 1024 * 1024,
 	}
 
 	creds := awsclient.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}
@@ -383,6 +518,12 @@ func (e *mockDriveEnv) s3ObjectCount() int {
 	return len(e.objects)
 }
 
+func (e *mockDriveEnv) activeMultipartCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.multiparts)
+}
+
 func (e *mockDriveEnv) createFolder(t *testing.T, userSub, parentID, name string) Item {
 	t.Helper()
 	rec := e.doJSON(userSub, http.MethodPost, "/api/folders", map[string]any{
@@ -426,14 +567,68 @@ func (e *mockDriveEnv) serveAWS(w http.ResponseWriter, r *http.Request) {
 
 func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
 	key := r.URL.Path
+	q := r.URL.Query()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	switch r.Method {
+	case http.MethodPost:
+		if q.Has("uploads") {
+			e.nextMPID++
+			uploadID := fmt.Sprintf("mp-upload-%d", e.nextMPID)
+			e.multiparts[uploadID] = make(map[int][]byte)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, uploadID)
+			return
+		}
+		if uploadID := q.Get("uploadId"); uploadID != "" {
+			partsMap, ok := e.multiparts[uploadID]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var reqXML struct {
+				Parts []awsclient.CompletedPart `xml:"Part"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&reqXML); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var combined bytes.Buffer
+			for _, p := range reqXML.Parts {
+				chunk, exists := partsMap[p.PartNumber]
+				if !exists {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				combined.Write(chunk)
+			}
+			e.objects[key] = combined.Bytes()
+			delete(e.multiparts, uploadID)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult><ETag>"assembled"</ETag></CompleteMultipartUploadResult>`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+
 	case http.MethodPut:
 		data, _ := io.ReadAll(r.Body)
+		if uploadID := q.Get("uploadId"); uploadID != "" {
+			partNum, err := strconv.Atoi(q.Get("partNumber"))
+			partsMap, ok := e.multiparts[uploadID]
+			if err != nil || !ok || partNum < 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			partsMap[partNum] = data
+			sum := md5.Sum(data)
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		e.objects[key] = data
 		w.WriteHeader(http.StatusOK)
+
 	case http.MethodHead:
 		data, ok := e.objects[key]
 		if !ok {
@@ -442,9 +637,16 @@ func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
+
 	case http.MethodDelete:
+		if uploadID := q.Get("uploadId"); uploadID != "" {
+			delete(e.multiparts, uploadID)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		delete(e.objects, key)
 		w.WriteHeader(http.StatusNoContent)
+
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}

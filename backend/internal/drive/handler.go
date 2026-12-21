@@ -43,6 +43,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handl
 	mux.Handle("POST /api/files/{id}/complete", wrap(h.HandleCompleteUpload))
 	mux.Handle("GET /api/files/{id}/download-url", wrap(h.HandleDownloadURL))
 
+	mux.Handle("POST /api/files/multipart/init", wrap(h.HandleInitMultipartUpload))
+	mux.Handle("POST /api/files/{id}/multipart/part-urls", wrap(h.HandleMultipartPartURLs))
+	mux.Handle("POST /api/files/{id}/multipart/complete", wrap(h.HandleCompleteMultipartUpload))
+	mux.Handle("POST /api/files/{id}/multipart/abort", wrap(h.HandleAbortMultipartUpload))
+
 	mux.Handle("POST /api/items/{id}/share", wrap(h.HandleCreateShare))
 	mux.Handle("GET /api/items/{id}/shares", wrap(h.HandleListItemShares))
 	mux.Handle("DELETE /api/shares/{token}", wrap(h.HandleRevokeShare))
@@ -418,7 +423,11 @@ func (h *Handler) writeDriveError(w http.ResponseWriter, err error) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxDriveBodyBytes)
+	return decodeJSONWithLimit(w, r, dst, maxDriveBodyBytes)
+}
+
+func decodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {

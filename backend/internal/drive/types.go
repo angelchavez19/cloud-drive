@@ -16,6 +16,11 @@ const (
 	StatusPending = "PENDING"
 	StatusActive  = "ACTIVE"
 	StatusTrashed = "TRASHED"
+
+	ThumbnailStatusNone    = "NONE"
+	ThumbnailStatusPending = "PENDING"
+	ThumbnailStatusReady   = "READY"
+	ThumbnailStatusFailed  = "FAILED"
 )
 
 var (
@@ -34,21 +39,25 @@ var (
 )
 
 type Item struct {
-	ID        string `json:"id"`
-	ParentID  string `json:"parentId"`
-	Type      string `json:"type"`
-	Name      string `json:"name"`
-	MimeType  string `json:"mimeType,omitempty"`
-	Size      int64  `json:"size"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"createdAt"`
-	UpdatedAt string `json:"updatedAt"`
-	TrashedAt string `json:"trashedAt,omitempty"`
+	ID              string `json:"id"`
+	ParentID        string `json:"parentId"`
+	Type            string `json:"type"`
+	Name            string `json:"name"`
+	MimeType        string `json:"mimeType,omitempty"`
+	Size            int64  `json:"size"`
+	Status          string `json:"status"`
+	ThumbnailStatus string `json:"thumbnailStatus,omitempty"`
+	ThumbnailURL    string `json:"thumbnailUrl,omitempty"`
+	CreatedAt       string `json:"createdAt"`
+	UpdatedAt       string `json:"updatedAt"`
+	TrashedAt       string `json:"trashedAt,omitempty"`
 
 	// Internal fields not exposed directly in JSON responses
-	OwnerSub  string `json:"-"`
-	NameLower string `json:"-"`
-	S3Key     string `json:"-"`
+	OwnerSub     string `json:"-"`
+	NameLower    string `json:"-"`
+	S3Key        string `json:"-"`
+	UploadID     string `json:"-"`
+	ThumbnailKey string `json:"-"`
 }
 
 type Breadcrumb struct {
@@ -57,10 +66,12 @@ type Breadcrumb struct {
 }
 
 type Quota struct {
-	UsedBytes      int64 `json:"usedBytes"`
-	LimitBytes     int64 `json:"limitBytes"`
-	FileCount      int64 `json:"fileCount"`
-	MaxUploadBytes int64 `json:"maxUploadBytes"`
+	UsedBytes               int64 `json:"usedBytes"`
+	LimitBytes              int64 `json:"limitBytes"`
+	FileCount               int64 `json:"fileCount"`
+	MaxUploadBytes          int64 `json:"maxUploadBytes"`
+	MultipartThresholdBytes int64 `json:"multipartThresholdBytes"`
+	MultipartPartSizeBytes  int64 `json:"multipartPartSizeBytes"`
 }
 
 type ListItemsResult struct {
@@ -76,6 +87,23 @@ type UploadInitResult struct {
 	Method    string            `json:"method"`
 	Headers   map[string]string `json:"headers"`
 	ExpiresIn int               `json:"expiresIn"`
+}
+
+type MultipartInitResult struct {
+	Item       Item  `json:"item"`
+	PartSize   int64 `json:"partSize"`
+	TotalParts int   `json:"totalParts"`
+}
+
+type MultipartPartRequest struct {
+	PartNumber int   `json:"partNumber"`
+	Size       int64 `json:"size"`
+}
+
+type MultipartPartURL struct {
+	PartNumber int    `json:"partNumber"`
+	UploadURL  string `json:"uploadUrl"`
+	ExpiresIn  int    `json:"expiresIn"`
 }
 
 type DownloadURLResult struct {

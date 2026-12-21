@@ -16,13 +16,17 @@ import (
 	"cloud-drive/backend/internal/config"
 )
 
-const presignTTL = 5 * time.Minute
+const (
+	presignTTL          = 5 * time.Minute
+	thumbnailPresignTTL = 15 * time.Minute
+)
 
 type Service struct {
-	cfg     config.Config
-	store   *Store
-	s3      *awsclient.S3Client
-	nowFunc func() time.Time
+	cfg               config.Config
+	store             *Store
+	s3                *awsclient.S3Client
+	nowFunc           func() time.Time
+	thumbnailEligible func(mimeType, fileName string) bool
 }
 
 func NewService(cfg config.Config, store *Store, s3 *awsclient.S3Client) *Service {
@@ -34,12 +38,48 @@ func NewService(cfg config.Config, store *Store, s3 *awsclient.S3Client) *Servic
 	}
 }
 
+func (s *Service) SetThumbnailEligibility(fn func(mimeType, fileName string) bool) {
+	s.thumbnailEligible = fn
+}
+
+func (s *Service) initialThumbnailStatus(mimeType, fileName string, size int64) string {
+	if s.thumbnailEligible == nil || size <= 0 {
+		return ThumbnailStatusNone
+	}
+	if s.cfg.ThumbnailMaxSourceBytes > 0 && size > s.cfg.ThumbnailMaxSourceBytes {
+		return ThumbnailStatusNone
+	}
+	if s.thumbnailEligible(mimeType, fileName) {
+		return ThumbnailStatusPending
+	}
+	return ThumbnailStatusNone
+}
+
+func (s *Service) attachThumbnailURLs(items []Item) {
+	for i := range items {
+		if items[i].Type != ItemTypeFile || items[i].Status != StatusActive {
+			continue
+		}
+		if items[i].ThumbnailStatus == ThumbnailStatusReady && items[i].ThumbnailKey != "" {
+			if signed, err := s.s3.PresignGetObject(items[i].ThumbnailKey, "inline", "image/jpeg", thumbnailPresignTTL); err == nil {
+				items[i].ThumbnailURL = signed
+			}
+		}
+	}
+}
+
 func (s *Service) Ready() bool {
 	return len(s.cfg.MissingStorageVars()) == 0 && s.cfg.HasAWSAdminCredentials()
 }
 
 func (s *Service) GetQuota(ctx context.Context, userSub string) (Quota, error) {
-	return s.store.GetQuota(ctx, userSub, s.cfg.DefaultQuotaBytes, s.cfg.MaxUploadBytes)
+	q, err := s.store.GetQuota(ctx, userSub, s.cfg.DefaultQuotaBytes, s.cfg.MaxUploadBytes)
+	if err != nil {
+		return Quota{}, err
+	}
+	q.MultipartThresholdBytes = s.cfg.MultipartThresholdBytes
+	q.MultipartPartSizeBytes = s.cfg.MultipartPartSizeBytes
+	return q, nil
 }
 
 func (s *Service) ListItems(ctx context.Context, userSub, view, parentID, searchQuery string) (ListItemsResult, error) {
@@ -63,6 +103,7 @@ func (s *Service) ListItems(ctx context.Context, userSub, view, parentID, search
 			}
 		}
 		sortItemsFoldersFirst(matched)
+		s.attachThumbnailURLs(matched)
 		return ListItemsResult{
 			Items:       matched,
 			Breadcrumbs: []Breadcrumb{{ID: RootFolderID, Name: "My Drive"}},
@@ -83,6 +124,7 @@ func (s *Service) ListItems(ctx context.Context, userSub, view, parentID, search
 				files = append(files, it)
 			}
 		}
+		s.attachThumbnailURLs(files)
 		return ListItemsResult{
 			Items:       files,
 			Breadcrumbs: []Breadcrumb{{ID: RootFolderID, Name: "Recent"}},
@@ -123,6 +165,7 @@ func (s *Service) ListItems(ctx context.Context, userSub, view, parentID, search
 			return ListItemsResult{}, err
 		}
 		sortItemsFoldersFirst(items)
+		s.attachThumbnailURLs(items)
 		return ListItemsResult{
 			Items:       items,
 			Breadcrumbs: breadcrumbs,
@@ -311,6 +354,9 @@ func (s *Service) CompleteFileUpload(ctx context.Context, userSub, itemID string
 
 	item.Size = actualSize
 	item.Status = StatusActive
+	if item.ThumbnailStatus == "" {
+		item.ThumbnailStatus = s.initialThumbnailStatus(item.MimeType, item.Name, actualSize)
+	}
 	item.UpdatedAt = s.nowFunc().UTC().Format(time.RFC3339Nano)
 	if err := s.store.PutItem(ctx, item); err != nil {
 		return Item{}, err
@@ -514,6 +560,9 @@ func (s *Service) DeleteItemPermanently(ctx context.Context, userSub, itemID str
 			if err := s.s3.DeleteObject(ctx, node.S3Key); err != nil {
 				return err
 			}
+			if node.ThumbnailKey != "" {
+				_ = s.s3.DeleteObject(ctx, node.ThumbnailKey)
+			}
 			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
 			if node.Status != StatusPending {
 				freedBytes += node.Size
@@ -544,6 +593,9 @@ func (s *Service) EmptyTrash(ctx context.Context, userSub string) (int, error) {
 		if node.Type == ItemTypeFile && node.S3Key != "" {
 			if err := s.s3.DeleteObject(ctx, node.S3Key); err != nil {
 				return 0, err
+			}
+			if node.ThumbnailKey != "" {
+				_ = s.s3.DeleteObject(ctx, node.ThumbnailKey)
 			}
 			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
 			freedBytes += node.Size
