@@ -53,4 +53,20 @@ func TestPresignPutAndGetURLs(t *testing.T) {
 	if parsedGet.Query().Get("response-content-disposition") != `inline; filename="my file.pdf"` {
 		t.Fatalf("unexpected response-content-disposition: %q", parsedGet.Query().Get("response-content-disposition"))
 	}
+
+	partURL, err := s3.PresignUploadPart("users/u1/item1/archive.zip", "upload-id-123", 2, 8388608, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignUploadPart failed: %v", err)
+	}
+	parsedPart, err := url.Parse(partURL)
+	if err != nil {
+		t.Fatalf("parsing presigned UploadPart URL: %v", err)
+	}
+	pq := parsedPart.Query()
+	if pq.Get("partNumber") != "2" || pq.Get("uploadId") != "upload-id-123" || pq.Get("X-Amz-Expires") != "900" {
+		t.Fatalf("unexpected UploadPart query params: %s", partURL)
+	}
+	if !strings.Contains(pq.Get("X-Amz-SignedHeaders"), "content-length") {
+		t.Fatalf("expected content-length signed in UploadPart URL: %q", pq.Get("X-Amz-SignedHeaders"))
+	}
 }

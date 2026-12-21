@@ -31,14 +31,20 @@ type Config struct {
 	AutoConfirmLocal      bool
 
 	// CloudDrive storage (S3 + DynamoDB)
-	S3BucketName      string
-	S3Endpoint        string
-	S3PublicEndpoint  string
-	S3ForcePathStyle  bool
-	DynamoDBTableName string
-	DynamoDBEndpoint  string
-	MaxUploadBytes    int64
-	DefaultQuotaBytes int64
+	S3BucketName            string
+	S3Endpoint              string
+	S3PublicEndpoint        string
+	S3ForcePathStyle        bool
+	DynamoDBTableName       string
+	DynamoDBEndpoint        string
+	MaxUploadBytes          int64
+	DefaultQuotaBytes       int64
+	MultipartThresholdBytes int64
+	MultipartPartSizeBytes  int64
+
+	// Asynchronous thumbnail pipeline (SQS)
+	SQSThumbnailQueueURL    string
+	ThumbnailMaxSourceBytes int64
 }
 
 // LoadDotEnv loads KEY=VALUE pairs from a .env file if it exists without
@@ -112,13 +118,14 @@ func Load() Config {
 		s3PublicEndpoint = s3Endpoint
 	}
 	dynamoEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("DYNAMODB_ENDPOINT")))
+	sqsQueueURL := strings.TrimSpace(os.Getenv("SQS_THUMBNAIL_QUEUE_URL"))
 
 	awsAccessKey := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
 	awsSecretKey := strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
 	awsSessionToken := strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
 
 	// LocalStack accepts dummy credentials when none are explicitly configured.
-	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "") && awsAccessKey == "" && awsSecretKey == "" {
+	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "" || isLocalEndpoint(sqsQueueURL)) && awsAccessKey == "" && awsSecretKey == "" {
 		awsAccessKey = "test"
 		awsSecretKey = "test"
 	}
@@ -134,39 +141,49 @@ func Load() Config {
 		s3ForcePathStyle = strings.EqualFold(strings.TrimSpace(raw), "true")
 	}
 
-	maxUploadBytes := getEnvInt64("DRIVE_MAX_UPLOAD_BYTES", 100*1024*1024)          // 100 MB
-	defaultQuotaBytes := getEnvInt64("DRIVE_DEFAULT_QUOTA_BYTES", 5*1024*1024*1024) // 5 GB
+	maxUploadBytes := getEnvInt64("DRIVE_MAX_UPLOAD_BYTES", 2*1024*1024*1024)          // 2 GB
+	defaultQuotaBytes := getEnvInt64("DRIVE_DEFAULT_QUOTA_BYTES", 5*1024*1024*1024)    // 5 GB
+	multipartThreshold := getEnvInt64("DRIVE_MULTIPART_THRESHOLD_BYTES", 20*1024*1024) // 20 MB
+	multipartPartSize := getEnvInt64("DRIVE_MULTIPART_PART_SIZE_BYTES", 8*1024*1024)   // 8 MB (S3 min is 5 MB)
+	if multipartPartSize < 5*1024*1024 {
+		multipartPartSize = 5 * 1024 * 1024
+	}
+	thumbnailMaxSourceBytes := getEnvInt64("DRIVE_THUMBNAIL_MAX_SOURCE_BYTES", 25*1024*1024) // 25 MB
 
 	return Config{
-		Port:                  port,
-		FrontendURL:           frontendURL,
-		BackendURL:            backendURL,
-		CookieSecure:          cookieSecure,
-		AWSRegion:             awsRegion,
-		CognitoRegion:         cognitoRegion,
-		CognitoUserPoolID:     strings.TrimSpace(os.Getenv("COGNITO_USER_POOL_ID")),
-		CognitoClientID:       strings.TrimSpace(os.Getenv("COGNITO_CLIENT_ID")),
-		CognitoClientSecret:   strings.TrimSpace(os.Getenv("COGNITO_CLIENT_SECRET")),
-		CognitoDomain:         cognitoDomain,
-		CognitoInternalDomain: cognitoInternal,
-		CognitoEndpoint:       cognitoEndpoint,
-		CognitoIdentityProv:   provider,
-		CognitoOAuthScopes:    getEnvDefault("COGNITO_OAUTH_SCOPES", "openid email profile"),
-		CognitoOAuthPrompt:    strings.TrimSpace(os.Getenv("COGNITO_OAUTH_PROMPT")),
-		CognitoRedirectURI:    redirectURI,
-		CognitoLogoutURI:      logoutURI,
-		AWSAccessKeyID:        awsAccessKey,
-		AWSSecretAccessKey:    awsSecretKey,
-		AWSSessionToken:       awsSessionToken,
-		AutoConfirmLocal:      autoConfirmLocal,
-		S3BucketName:          strings.TrimSpace(os.Getenv("S3_BUCKET_NAME")),
-		S3Endpoint:            s3Endpoint,
-		S3PublicEndpoint:      s3PublicEndpoint,
-		S3ForcePathStyle:      s3ForcePathStyle,
-		DynamoDBTableName:     getEnvDefault("DYNAMODB_TABLE_NAME", "cloud-drive-items"),
-		DynamoDBEndpoint:      dynamoEndpoint,
-		MaxUploadBytes:        maxUploadBytes,
-		DefaultQuotaBytes:     defaultQuotaBytes,
+		Port:                    port,
+		FrontendURL:             frontendURL,
+		BackendURL:              backendURL,
+		CookieSecure:            cookieSecure,
+		AWSRegion:               awsRegion,
+		CognitoRegion:           cognitoRegion,
+		CognitoUserPoolID:       strings.TrimSpace(os.Getenv("COGNITO_USER_POOL_ID")),
+		CognitoClientID:         strings.TrimSpace(os.Getenv("COGNITO_CLIENT_ID")),
+		CognitoClientSecret:     strings.TrimSpace(os.Getenv("COGNITO_CLIENT_SECRET")),
+		CognitoDomain:           cognitoDomain,
+		CognitoInternalDomain:   cognitoInternal,
+		CognitoEndpoint:         cognitoEndpoint,
+		CognitoIdentityProv:     provider,
+		CognitoOAuthScopes:      getEnvDefault("COGNITO_OAUTH_SCOPES", "openid email profile"),
+		CognitoOAuthPrompt:      strings.TrimSpace(os.Getenv("COGNITO_OAUTH_PROMPT")),
+		CognitoRedirectURI:      redirectURI,
+		CognitoLogoutURI:        logoutURI,
+		AWSAccessKeyID:          awsAccessKey,
+		AWSSecretAccessKey:      awsSecretKey,
+		AWSSessionToken:         awsSessionToken,
+		AutoConfirmLocal:        autoConfirmLocal,
+		S3BucketName:            strings.TrimSpace(os.Getenv("S3_BUCKET_NAME")),
+		S3Endpoint:              s3Endpoint,
+		S3PublicEndpoint:        s3PublicEndpoint,
+		S3ForcePathStyle:        s3ForcePathStyle,
+		DynamoDBTableName:       getEnvDefault("DYNAMODB_TABLE_NAME", "cloud-drive-items"),
+		DynamoDBEndpoint:        dynamoEndpoint,
+		MaxUploadBytes:          maxUploadBytes,
+		DefaultQuotaBytes:       defaultQuotaBytes,
+		MultipartThresholdBytes: multipartThreshold,
+		MultipartPartSizeBytes:  multipartPartSize,
+		SQSThumbnailQueueURL:    sqsQueueURL,
+		ThumbnailMaxSourceBytes: thumbnailMaxSourceBytes,
 	}
 }
 
