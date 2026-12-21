@@ -3,17 +3,28 @@
 import {
   Check,
   Copy,
+  Download,
   Folder,
+  History,
   KeyRound,
   Link2,
   Loader2,
   Lock,
+  RotateCcw,
   ShieldCheck,
   Trash2,
+  Upload,
   UserPlus,
   Users,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,16 +45,24 @@ import {
 } from "@/lib/api";
 import {
   type CollaboratorGrant,
+  completeFileVersionUpload,
   createShareLink,
   type DriveItem,
+  type FileVersion,
+  formatBytes,
   formatDate,
+  getFileVersionDownloadUrl,
   grantCollaborator,
+  initFileVersionUpload,
   listDriveFolders,
+  listFileVersions,
   listItemCollaborators,
   listItemShares,
+  restoreFileVersion,
   revokeCollaborator,
   revokeShareLink,
   type ShareLink,
+  uploadToPresignedUrl,
 } from "@/lib/drive-api";
 
 export function NewFolderDialog({
@@ -418,16 +437,22 @@ export function ShareDialog({
 
   const [error, setError] = useState<string | null>(null);
 
-  const loadAll = useCallback(async (itemId: string) => {
+  const loadAll = useCallback(async (target: DriveItem) => {
     setLoading(true);
     setError(null);
     try {
-      const [sharesRes, collabsRes] = await Promise.all([
-        listItemShares(itemId),
-        listItemCollaborators(itemId),
-      ]);
-      setShares(sharesRes.shares);
-      setCollaborators(collabsRes.collaborators);
+      if (target.type === "FOLDER") {
+        const collabsRes = await listItemCollaborators(target.id);
+        setShares([]);
+        setCollaborators(collabsRes.collaborators);
+      } else {
+        const [sharesRes, collabsRes] = await Promise.all([
+          listItemShares(target.id),
+          listItemCollaborators(target.id),
+        ]);
+        setShares(sharesRes.shares);
+        setCollaborators(collabsRes.collaborators);
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not load sharing settings.",
@@ -439,7 +464,7 @@ export function ShareDialog({
 
   useEffect(() => {
     if (item) {
-      void loadAll(item.id);
+      void loadAll(item);
     } else {
       setShares([]);
       setCollaborators([]);
@@ -539,25 +564,33 @@ export function ShareDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Link2 className="size-4 text-primary" />
+            {item?.type === "FOLDER" ? (
+              <Users className="size-4 text-primary" />
+            ) : (
+              <Link2 className="size-4 text-primary" />
+            )}
             Share &ldquo;{item?.name}&rdquo;
           </DialogTitle>
           <DialogDescription>
-            Share with specific people by email or create a public link.
+            {item?.type === "FOLDER"
+              ? "Share this folder and all items inside it with specific people by email."
+              : "Share with specific people by email or create a public link."}
           </DialogDescription>
         </DialogHeader>
 
         <Tabs defaultValue="people" className="gap-4">
-          <TabsList className="grid w-full grid-cols-2">
-            <TabsTrigger value="people">
-              <Users className="size-3.5" />
-              People ({collaborators.length})
-            </TabsTrigger>
-            <TabsTrigger value="links">
-              <Link2 className="size-3.5" />
-              Public link ({shares.length})
-            </TabsTrigger>
-          </TabsList>
+          {item?.type !== "FOLDER" && (
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="people">
+                <Users className="size-3.5" />
+                People ({collaborators.length})
+              </TabsTrigger>
+              <TabsTrigger value="links">
+                <Link2 className="size-3.5" />
+                Public link ({shares.length})
+              </TabsTrigger>
+            </TabsList>
+          )}
 
           <TabsContent value="people" className="space-y-4">
             <form onSubmit={handleInvite} className="space-y-2.5">
@@ -770,6 +803,218 @@ export function ShareDialog({
             </div>
           </TabsContent>
         </Tabs>
+
+        <DialogFooter showCloseButton />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function VersionHistoryDialog({
+  item,
+  onOpenChange,
+  onUpdated,
+}: {
+  item: DriveItem | null;
+  onOpenChange: (open: boolean) => void;
+  onUpdated: () => Promise<void>;
+}) {
+  const [versions, setVersions] = useState<FileVersion[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const loadVersions = useCallback(async (itemId: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await listFileVersions(itemId);
+      setVersions(res.versions);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not load version history.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (item) {
+      void loadVersions(item.id);
+    } else {
+      setVersions([]);
+      setError(null);
+    }
+  }, [item, loadVersions]);
+
+  async function handleUploadVersion(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!item || !file) return;
+
+    setUploading(true);
+    setError(null);
+    try {
+      const mimeType = file.type || item.mimeType || "application/octet-stream";
+      const init = await initFileVersionUpload(item.id, {
+        mimeType,
+        size: file.size,
+      });
+      await uploadToPresignedUrl(init.uploadUrl, file, init.headers);
+      await completeFileVersionUpload(item.id, mimeType);
+      await Promise.all([loadVersions(item.id), onUpdated()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not upload new version.",
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleDownloadVersion(versionId: string) {
+    if (!item) return;
+    setError(null);
+    try {
+      const res = await getFileVersionDownloadUrl(
+        item.id,
+        versionId,
+        "attachment",
+      );
+      const link = document.createElement("a");
+      link.href = res.url;
+      link.download = item.name;
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not download version.",
+      );
+    }
+  }
+
+  async function handleRestoreVersion(versionId: string) {
+    if (!item) return;
+    setRestoringId(versionId);
+    setError(null);
+    try {
+      await restoreFileVersion(item.id, versionId);
+      await Promise.all([loadVersions(item.id), onUpdated()]);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not restore version.",
+      );
+    } finally {
+      setRestoringId(null);
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <History className="size-4 text-primary" />
+            Version history
+          </DialogTitle>
+          <DialogDescription>
+            {item?.name} — upload a new version or restore an earlier revision.
+          </DialogDescription>
+        </DialogHeader>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => void handleUploadVersion(e)}
+        />
+
+        <div className="space-y-3">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-full"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {uploading ? (
+              <Loader2 className="animate-spin" />
+            ) : (
+              <Upload className="size-3.5" />
+            )}
+            Upload new version
+          </Button>
+
+          {error && <FieldError>{error}</FieldError>}
+
+          {loading ? (
+            <div className="flex justify-center py-6 text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+            </div>
+          ) : versions.length === 0 ? (
+            <p className="rounded-lg border border-dashed py-6 text-center text-xs text-muted-foreground">
+              No S3 versions recorded yet.
+            </p>
+          ) : (
+            <div className="max-h-64 space-y-2 overflow-y-auto">
+              {versions.map((ver, idx) => (
+                <div
+                  key={ver.versionId}
+                  className="flex items-center justify-between gap-2 rounded-lg border p-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium">
+                        Version {versions.length - idx}
+                      </span>
+                      {ver.isLatest && (
+                        <Badge variant="secondary" className="h-4 text-[10px]">
+                          Current
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="text-muted-foreground">
+                      {formatDate(ver.lastModified)} · {formatBytes(ver.size)}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Download version ${versions.length - idx}`}
+                      onClick={() => void handleDownloadVersion(ver.versionId)}
+                    >
+                      <Download className="size-3.5" />
+                    </Button>
+                    {!ver.isLatest && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Restore version ${versions.length - idx}`}
+                        disabled={restoringId === ver.versionId}
+                        onClick={() => void handleRestoreVersion(ver.versionId)}
+                      >
+                        {restoringId === ver.versionId ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="size-3.5" />
+                        )}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         <DialogFooter showCloseButton />
       </DialogContent>

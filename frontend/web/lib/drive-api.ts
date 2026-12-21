@@ -113,6 +113,23 @@ export interface SharedWithMeItem {
   item: DriveItem;
 }
 
+export interface SharedFolderListResponse {
+  items: DriveItem[];
+  breadcrumbs: Breadcrumb[];
+  folder: DriveItem;
+  ownerSub: string;
+  ownerEmail: string;
+  role: "viewer" | "editor";
+}
+
+export interface FileVersion {
+  versionId: string;
+  size: number;
+  etag?: string;
+  lastModified: string;
+  isLatest: boolean;
+}
+
 export interface PublicDownloadResponse {
   url: string;
   expiresIn: number;
@@ -366,6 +383,69 @@ export function revokeCollaborator(
 
 export function listSharedWithMe(): Promise<{ items: SharedWithMeItem[] }> {
   return driveRequest<{ items: SharedWithMeItem[] }>("/api/shared-with-me");
+}
+
+export function listSharedFolderItems(
+  ownerSub: string,
+  folderId: string,
+): Promise<SharedFolderListResponse> {
+  return driveRequest<SharedFolderListResponse>(
+    `/api/shared/${encodeURIComponent(ownerSub)}/${encodeURIComponent(folderId)}/items`,
+  );
+}
+
+export function listFileVersions(
+  itemId: string,
+): Promise<{ versions: FileVersion[] }> {
+  return driveRequest<{ versions: FileVersion[] }>(
+    `/api/files/${encodeURIComponent(itemId)}/versions`,
+  );
+}
+
+export function initFileVersionUpload(
+  itemId: string,
+  input: { mimeType: string; size: number },
+): Promise<UploadInitResponse> {
+  return driveRequest<UploadInitResponse>(
+    `/api/files/${encodeURIComponent(itemId)}/versions/upload-url`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function completeFileVersionUpload(
+  itemId: string,
+  mimeType?: string,
+): Promise<{ item: DriveItem }> {
+  return driveRequest<{ item: DriveItem }>(
+    `/api/files/${encodeURIComponent(itemId)}/versions/complete`,
+    {
+      method: "POST",
+      body: JSON.stringify(mimeType ? { mimeType } : {}),
+    },
+  );
+}
+
+export function getFileVersionDownloadUrl(
+  itemId: string,
+  versionId: string,
+  disposition: "attachment" | "inline" = "attachment",
+): Promise<DownloadUrlResponse> {
+  return driveRequest<DownloadUrlResponse>(
+    `/api/files/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/download-url?disposition=${disposition}`,
+  );
+}
+
+export function restoreFileVersion(
+  itemId: string,
+  versionId: string,
+): Promise<{ restored: boolean; item: DriveItem }> {
+  return driveRequest<{ restored: boolean; item: DriveItem }>(
+    `/api/files/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/restore`,
+    { method: "POST" },
+  );
 }
 
 export function getSharedFileDownloadUrl(

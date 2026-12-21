@@ -18,6 +18,7 @@ import {
   FolderInput,
   FolderPlus,
   HardDrive,
+  History,
   KeyRound,
   LayoutGrid,
   Link2,
@@ -51,6 +52,7 @@ import {
   NewFolderDialog,
   RenameDialog,
   ShareDialog,
+  VersionHistoryDialog,
 } from "@/components/drive/drive-dialogs";
 import { FilePreviewDialog } from "@/components/drive/file-preview-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -92,6 +94,7 @@ import {
   getSharedFileDownloadUrl,
   initFileUpload,
   listDriveItems,
+  listSharedFolderItems,
   listSharedWithMe,
   renameSharedFile,
   restoreDriveItem,
@@ -203,6 +206,10 @@ export function DriveWorkspace({
 
   const [items, setItems] = useState<DriveItem[]>([]);
   const [sharedItems, setSharedItems] = useState<SharedWithMeItem[]>([]);
+  const [sharedFolder, setSharedFolder] = useState<{
+    ownerSub: string;
+    folderId: string;
+  } | null>(null);
   const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([
     { id: "root", name: "My Drive" },
   ]);
@@ -224,6 +231,7 @@ export function DriveWorkspace({
   );
   const [moveTarget, setMoveTarget] = useState<DriveItem | null>(null);
   const [shareTarget, setShareTarget] = useState<DriveItem | null>(null);
+  const [versionTarget, setVersionTarget] = useState<DriveItem | null>(null);
   const [previewTarget, setPreviewTarget] = useState<DriveItem | null>(null);
   const [previewSharedOwner, setPreviewSharedOwner] = useState<string | null>(
     null,
@@ -269,10 +277,31 @@ export function DriveWorkspace({
       }
       try {
         if (navView === "shared" && !debouncedSearch) {
-          const res = await listSharedWithMe();
-          setSharedItems(res.items);
-          setItems([]);
-          setBreadcrumbs([{ id: "root", name: "Shared with me" }]);
+          if (sharedFolder) {
+            const res = await listSharedFolderItems(
+              sharedFolder.ownerSub,
+              sharedFolder.folderId,
+            );
+            setSharedItems(
+              res.items.map((child) => ({
+                ownerSub: res.ownerSub,
+                ownerEmail: res.ownerEmail,
+                role: res.role,
+                sharedAt: child.updatedAt,
+                item: child,
+              })),
+            );
+            setItems([]);
+            setBreadcrumbs([
+              { id: "shared-root", name: "Shared with me" },
+              ...res.breadcrumbs,
+            ]);
+          } else {
+            const res = await listSharedWithMe();
+            setSharedItems(res.items);
+            setItems([]);
+            setBreadcrumbs([{ id: "shared-root", name: "Shared with me" }]);
+          }
         } else {
           const res = await listDriveItems({
             view: navView === "shared" ? "drive" : navView,
@@ -303,7 +332,7 @@ export function DriveWorkspace({
         }
       }
     },
-    [navView, currentFolderId, debouncedSearch],
+    [navView, currentFolderId, debouncedSearch, sharedFolder],
   );
 
   useEffect(() => {
@@ -506,10 +535,17 @@ export function DriveWorkspace({
   function handleOpenItem(item: DriveItem, sharedOwnerSub?: string) {
     if (navView === "trash") return;
     if (item.type === "FOLDER") {
-      setNavView("drive");
-      setSearchInput("");
-      setDebouncedSearch("");
-      setCurrentFolderId(item.id);
+      if (sharedOwnerSub) {
+        setNavView("shared");
+        setSearchInput("");
+        setDebouncedSearch("");
+        setSharedFolder({ ownerSub: sharedOwnerSub, folderId: item.id });
+      } else {
+        setNavView("drive");
+        setSearchInput("");
+        setDebouncedSearch("");
+        setCurrentFolderId(item.id);
+      }
     } else {
       setPreviewSharedOwner(sharedOwnerSub ?? null);
       setPreviewTarget(item);
@@ -799,6 +835,7 @@ export function DriveWorkspace({
                 label="Shared with me"
                 onClick={() => {
                   setNavView("shared");
+                  setSharedFolder(null);
                   setSearchInput("");
                 }}
               />
@@ -899,7 +936,10 @@ export function DriveWorkspace({
                 type="button"
                 size="sm"
                 variant={navView === "shared" ? "secondary" : "ghost"}
-                onClick={() => setNavView("shared")}
+                onClick={() => {
+                  setNavView("shared");
+                  setSharedFolder(null);
+                }}
               >
                 Shared
               </Button>
@@ -978,8 +1018,18 @@ export function DriveWorkspace({
                         <button
                           type="button"
                           onClick={() => {
-                            setNavView("drive");
-                            setCurrentFolderId(crumb.id);
+                            if (navView === "shared") {
+                              if (crumb.id === "shared-root") {
+                                setSharedFolder(null);
+                              } else {
+                                setSharedFolder((prev) =>
+                                  prev ? { ...prev, folderId: crumb.id } : null,
+                                );
+                              }
+                            } else {
+                              setNavView("drive");
+                              setCurrentFolderId(crumb.id);
+                            }
                           }}
                           className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
@@ -1127,7 +1177,9 @@ export function DriveWorkspace({
                           </Badge>
                         </TableCell>
                         <TableCell className="hidden text-muted-foreground md:table-cell">
-                          {formatBytes(entry.item.size)}
+                          {entry.item.type === "FOLDER"
+                            ? "—"
+                            : formatBytes(entry.item.size)}
                         </TableCell>
                         <TableCell className="text-right">
                           <DropdownMenu>
@@ -1147,20 +1199,31 @@ export function DriveWorkspace({
                                   handleOpenItem(entry.item, entry.ownerSub)
                                 }
                               >
-                                <Eye />
-                                Preview
+                                {entry.item.type === "FOLDER" ? (
+                                  <>
+                                    <Folder />
+                                    Open folder
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye />
+                                    Preview
+                                  </>
+                                )}
                               </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onSelect={() =>
-                                  void handleDownload(
-                                    entry.item,
-                                    entry.ownerSub,
-                                  )
-                                }
-                              >
-                                <Download />
-                                Download
-                              </DropdownMenuItem>
+                              {entry.item.type === "FILE" && (
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    void handleDownload(
+                                      entry.item,
+                                      entry.ownerSub,
+                                    )
+                                  }
+                                >
+                                  <Download />
+                                  Download
+                                </DropdownMenuItem>
+                              )}
                               {entry.role === "editor" && (
                                 <>
                                   <DropdownMenuSeparator />
@@ -1295,6 +1358,7 @@ export function DriveWorkspace({
                           onPreview={() => setPreviewTarget(item)}
                           onDownload={() => void handleDownload(item)}
                           onShare={() => setShareTarget(item)}
+                          onVersions={() => setVersionTarget(item)}
                           onRename={() => setRenameTarget(item)}
                           onMove={() => setMoveTarget(item)}
                           onTrash={() => void handleTrashItems([item.id])}
@@ -1331,6 +1395,7 @@ export function DriveWorkspace({
                       onPreview={() => setPreviewTarget(item)}
                       onDownload={() => void handleDownload(item)}
                       onShare={() => setShareTarget(item)}
+                      onVersions={() => setVersionTarget(item)}
                       onRename={() => setRenameTarget(item)}
                       onMove={() => setMoveTarget(item)}
                       onTrash={() => void handleTrashItems([item.id])}
@@ -1529,6 +1594,14 @@ export function DriveWorkspace({
         }}
       />
 
+      <VersionHistoryDialog
+        item={versionTarget}
+        onOpenChange={(open) => {
+          if (!open) setVersionTarget(null);
+        }}
+        onUpdated={refreshAll}
+      />
+
       <AccountSecurityDialog
         open={securityOpen}
         onOpenChange={setSecurityOpen}
@@ -1585,6 +1658,7 @@ function ItemActionsMenu({
   onPreview,
   onDownload,
   onShare,
+  onVersions,
   onRename,
   onMove,
   onTrash,
@@ -1596,6 +1670,7 @@ function ItemActionsMenu({
   onPreview: () => void;
   onDownload: () => void;
   onShare: () => void;
+  onVersions: () => void;
   onRename: () => void;
   onMove: () => void;
   onTrash: () => void;
@@ -1639,13 +1714,17 @@ function ItemActionsMenu({
                   <Download />
                   Download
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={onShare}>
-                  <Link2 />
-                  Share link
+                <DropdownMenuItem onSelect={onVersions}>
+                  <History />
+                  Version history
                 </DropdownMenuItem>
-                <DropdownMenuSeparator />
               </>
             )}
+            <DropdownMenuItem onSelect={onShare}>
+              {item.type === "FOLDER" ? <Users /> : <Link2 />}
+              Share
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={onRename}>
               <Pencil />
               Rename
