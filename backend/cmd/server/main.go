@@ -50,6 +50,11 @@ func main() {
 		Endpoint:    cfg.DynamoDBEndpoint,
 		Credentials: awsCreds,
 	}, httpClient)
+	if cfg.DynamoDBTableName != "" && awsCreds.Valid() {
+		authHandler.SetPasswordSetupStore(auth.NewDynamoPasswordSetupStore(dynamoClient, logger))
+		authHandler.SetRateLimiter(auth.NewDynamoRateLimiter(dynamoClient, 20, time.Minute, logger))
+		logger.Info("enabled DynamoDB multi-instance auth stores", "table", cfg.DynamoDBTableName)
+	}
 	driveStore := drive.NewStore(dynamoClient)
 	driveService := drive.NewService(cfg, driveStore, s3Client)
 	driveService.SetThumbnailEligibility(func(mimeType, fileName string) bool {

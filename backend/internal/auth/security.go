@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -78,6 +79,17 @@ type PasswordSetupChallenge struct {
 	ExpiresAt      time.Time
 }
 
+type PasswordSetupRepository interface {
+	Issue(ctx context.Context, challenge PasswordSetupChallenge) (string, time.Time, error)
+	Peek(ctx context.Context, token, expectedSub, expectedEmail string) (PasswordSetupChallenge, bool)
+	Consume(ctx context.Context, token, expectedSub, expectedEmail string) (PasswordSetupChallenge, bool)
+	Revoke(ctx context.Context, token string)
+}
+
+type RequestRateLimiter interface {
+	Allow(ctx context.Context, key string) bool
+}
+
 type PasswordSetupStore struct {
 	mu      sync.Mutex
 	entries map[string]PasswordSetupChallenge
@@ -91,7 +103,7 @@ func NewPasswordSetupStore() *PasswordSetupStore {
 	}
 }
 
-func (s *PasswordSetupStore) Issue(challenge PasswordSetupChallenge) (string, time.Time, error) {
+func (s *PasswordSetupStore) Issue(_ context.Context, challenge PasswordSetupChallenge) (string, time.Time, error) {
 	token, err := generateRandomToken(32)
 	if err != nil {
 		return "", time.Time{}, err
@@ -108,7 +120,7 @@ func (s *PasswordSetupStore) Issue(challenge PasswordSetupChallenge) (string, ti
 	return token, expiresAt, nil
 }
 
-func (s *PasswordSetupStore) Peek(token, expectedSub, expectedEmail string) (PasswordSetupChallenge, bool) {
+func (s *PasswordSetupStore) Peek(_ context.Context, token, expectedSub, expectedEmail string) (PasswordSetupChallenge, bool) {
 	if token == "" {
 		return PasswordSetupChallenge{}, false
 	}
@@ -129,7 +141,7 @@ func (s *PasswordSetupStore) Peek(token, expectedSub, expectedEmail string) (Pas
 	return entry, true
 }
 
-func (s *PasswordSetupStore) Consume(token, expectedSub, expectedEmail string) (PasswordSetupChallenge, bool) {
+func (s *PasswordSetupStore) Consume(_ context.Context, token, expectedSub, expectedEmail string) (PasswordSetupChallenge, bool) {
 	if token == "" {
 		return PasswordSetupChallenge{}, false
 	}
@@ -151,7 +163,7 @@ func (s *PasswordSetupStore) Consume(token, expectedSub, expectedEmail string) (
 	return entry, true
 }
 
-func (s *PasswordSetupStore) Revoke(token string) {
+func (s *PasswordSetupStore) Revoke(_ context.Context, token string) {
 	if token == "" {
 		return
 	}
@@ -192,7 +204,7 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	}
 }
 
-func (rl *RateLimiter) Allow(key string) bool {
+func (rl *RateLimiter) Allow(_ context.Context, key string) bool {
 	if rl == nil || rl.limit <= 0 {
 		return true
 	}

@@ -625,7 +625,7 @@ func (h *Handler) HandlePasswordSetupStatus(w http.ResponseWriter, r *http.Reque
 	}
 
 	token := readCookieValue(r, cookieSetPasswordToken)
-	challenge, valid := h.setupStore.Peek(token, user.Sub, user.Email)
+	challenge, valid := h.setupStore.Peek(r.Context(), token, user.Sub, user.Email)
 	if !valid {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated": true,
@@ -676,7 +676,7 @@ func (h *Handler) HandlePasswordSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := readCookieValue(r, cookieSetPasswordToken)
-	if _, valid := h.setupStore.Peek(token, user.Sub, user.Email); !valid {
+	if _, valid := h.setupStore.Peek(r.Context(), token, user.Sub, user.Email); !valid {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"code":    "oauth_reauth_required",
 			"message": "Please re-authenticate with your OAuth provider before creating a password.",
@@ -698,7 +698,7 @@ func (h *Handler) HandlePasswordSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Atomically consume the single-use step-up OAuth proof right before mutating Cognito.
-	challenge, consumed := h.setupStore.Consume(token, user.Sub, user.Email)
+	challenge, consumed := h.setupStore.Consume(r.Context(), token, user.Sub, user.Email)
 	h.deleteCookie(w, cookieSetPasswordToken)
 	if !consumed {
 		writeJSON(w, http.StatusForbidden, map[string]any{
@@ -976,7 +976,7 @@ func (h *Handler) enforcePostSecurity(w http.ResponseWriter, r *http.Request, ac
 		return false
 	}
 
-	if !h.rateLimiter.Allow(action + ":" + clientIP(r)) {
+	if !h.rateLimiter.Allow(r.Context(), action+":"+clientIP(r)) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"code":    "rate_limited",
 			"message": "Too many requests. Please wait a moment and try again.",

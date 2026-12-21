@@ -38,8 +38,8 @@ type Handler struct {
 	cfg         config.Config
 	cognito     *CognitoClient
 	verifier    *JWKSVerifier
-	setupStore  *PasswordSetupStore
-	rateLimiter *RateLimiter
+	setupStore  PasswordSetupRepository
+	rateLimiter RequestRateLimiter
 }
 
 func NewHandler(cfg config.Config, cognito *CognitoClient, verifier *JWKSVerifier) *Handler {
@@ -49,6 +49,18 @@ func NewHandler(cfg config.Config, cognito *CognitoClient, verifier *JWKSVerifie
 		verifier:    verifier,
 		setupStore:  NewPasswordSetupStore(),
 		rateLimiter: NewRateLimiter(20, time.Minute),
+	}
+}
+
+func (h *Handler) SetPasswordSetupStore(store PasswordSetupRepository) {
+	if store != nil {
+		h.setupStore = store
+	}
+}
+
+func (h *Handler) SetRateLimiter(limiter RequestRateLimiter) {
+	if limiter != nil {
+		h.rateLimiter = limiter
 	}
 }
 
@@ -215,7 +227,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 
 		providerName, providerUserID := extractOAuthProviderIdentity(user)
-		setupToken, _, err := h.setupStore.Issue(PasswordSetupChallenge{
+		setupToken, _, err := h.setupStore.Issue(r.Context(), PasswordSetupChallenge{
 			Sub:            user.Sub,
 			Email:          user.Email,
 			Name:           user.Name,
@@ -392,7 +404,7 @@ func (h *Handler) clearTransientCookies(w http.ResponseWriter) {
 
 func (h *Handler) clearPasswordSetupCookie(w http.ResponseWriter, r *http.Request) {
 	if token := readCookieValue(r, cookieSetPasswordToken); token != "" {
-		h.setupStore.Revoke(token)
+		h.setupStore.Revoke(r.Context(), token)
 	}
 	h.deleteCookie(w, cookieSetPasswordToken)
 }
