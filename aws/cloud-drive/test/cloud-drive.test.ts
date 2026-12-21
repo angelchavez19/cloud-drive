@@ -242,7 +242,128 @@ describe('CloudDriveStack Cognito Auth', () => {
       },
     });
 
-    // 3 core alarms + 1 ALB 5xx alarm
+    // 3 core alarms + 1 ALB 5xx alarm, all wired to SNS alerts topic
     template.resourceCountIs('AWS::CloudWatch::Alarm', 4);
+    template.hasResourceProperties('AWS::SNS::Topic', {
+      TopicName: 'cloud-drive-alerts',
+    });
+  });
+
+  test('wires all CloudWatch alarms to SNS topic with email and HTTPS webhook subscriptions', () => {
+    const app = new cdk.App();
+    const stack = new CloudDriveStack(app, 'TestAlertsStack', {
+      cognitoDomainPrefix: 'alerts-cloud-drive',
+      deployBackend: true,
+      backendImageUri: 'public.ecr.aws/example/clouddrive-api:latest',
+      alarmEmails: ['ops@example.com', 'oncall@example.com'],
+      alarmWebhookUrl: 'https://hooks.example.com/sns/clouddrive',
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.hasResourceProperties('AWS::SNS::Topic', {
+      TopicName: 'cloud-drive-alerts',
+      DisplayName: 'CloudDrive Operational Alerts',
+    });
+
+    // TLS-only SNS topic policy
+    template.hasResourceProperties('AWS::SNS::TopicPolicy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: 'Deny',
+            Condition: {
+              Bool: { 'aws:SecureTransport': 'false' },
+            },
+          }),
+        ]),
+      },
+    });
+
+    template.hasResourceProperties('AWS::SNS::Subscription', {
+      Protocol: 'email',
+      Endpoint: 'ops@example.com',
+    });
+    template.hasResourceProperties('AWS::SNS::Subscription', {
+      Protocol: 'email',
+      Endpoint: 'oncall@example.com',
+    });
+    template.hasResourceProperties('AWS::SNS::Subscription', {
+      Protocol: 'https',
+      Endpoint: 'https://hooks.example.com/sns/clouddrive',
+    });
+
+    const alarms = template.findResources('AWS::CloudWatch::Alarm');
+    expect(Object.keys(alarms)).toHaveLength(4);
+    for (const alarmDef of Object.values(alarms)) {
+      const props = alarmDef.Properties as {
+        AlarmActions?: unknown[];
+        OKActions?: unknown[];
+      };
+      expect(props.AlarmActions).toHaveLength(1);
+      expect(props.OKActions).toHaveLength(1);
+    }
+  });
+
+  test('auto-provisions DNS-validated ACM certificate, HTTPS URLs, and data retention when configured', () => {
+    const app = new cdk.App();
+    const stack = new CloudDriveStack(app, 'TestManagedHttpsStack', {
+      cognitoDomainPrefix: 'managed-https-drive',
+      deployBackend: true,
+      deployFrontend: true,
+      backendImageUri: 'public.ecr.aws/example/clouddrive-api:latest',
+      frontendImageUri: 'public.ecr.aws/example/clouddrive-web:latest',
+      apiDomainName: 'api.clouddrive.example.com',
+      frontendDomainName: 'drive.clouddrive.example.com',
+      hostedZoneId: 'Z1234567890ABC',
+      hostedZoneName: 'clouddrive.example.com',
+      retainData: true,
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.hasResourceProperties('AWS::CertificateManager::Certificate', {
+      DomainName: 'drive.clouddrive.example.com',
+      SubjectAlternativeNames: ['api.clouddrive.example.com'],
+      ValidationMethod: 'DNS',
+    });
+
+    template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+      CallbackURLs: Match.arrayWith([
+        'https://api.clouddrive.example.com/auth/callback',
+      ]),
+      LogoutURLs: Match.arrayWith(['https://drive.clouddrive.example.com']),
+    });
+
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      CorsConfiguration: {
+        CorsRules: Match.arrayWith([
+          Match.objectLike({
+            AllowedOrigins: Match.arrayWith([
+              'https://drive.clouddrive.example.com',
+            ]),
+          }),
+        ]),
+      },
+    });
+
+    template.hasResource('AWS::S3::Bucket', {
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+    });
+
+    template.hasResource('AWS::DynamoDB::GlobalTable', {
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+      Properties: Match.objectLike({
+        Replicas: Match.arrayWith([
+          Match.objectLike({
+            PointInTimeRecoverySpecification: {
+              PointInTimeRecoveryEnabled: true,
+            },
+          }),
+        ]),
+      }),
+    });
   });
 });

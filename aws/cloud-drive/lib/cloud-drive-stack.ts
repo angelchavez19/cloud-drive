@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib/core';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
@@ -13,6 +14,8 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3n from 'aws-cdk-lib/aws-s3-notifications';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
 
@@ -81,9 +84,23 @@ export interface CloudDriveStackProps extends cdk.StackProps {
   readonly frontendDomainName?: string;
   /**
    * Optional Route53 Hosted Zone ID & Name when wiring custom domains.
+   * When set without certificateArn, a DNS-validated ACM certificate is automatically provisioned.
    */
   readonly hostedZoneId?: string;
   readonly hostedZoneName?: string;
+  /**
+   * Optional email addresses subscribed to the CloudWatch alarm SNS topic.
+   */
+  readonly alarmEmails?: string[];
+  /**
+   * Optional HTTPS webhook URL (e.g. Slack/PagerDuty/SNS HTTPS endpoint) subscribed to the alarm SNS topic.
+   */
+  readonly alarmWebhookUrl?: string;
+  /**
+   * When true, retains Cognito UserPool, S3 bucket, and DynamoDB table on stack deletion
+   * and enables DynamoDB Point-in-Time Recovery (recommended for production).
+   */
+  readonly retainData?: boolean;
 }
 
 export class CloudDriveStack extends cdk.Stack {
@@ -95,11 +112,51 @@ export class CloudDriveStack extends cdk.Stack {
   public readonly itemsTable: dynamodb.TableV2;
   public readonly thumbnailDeadLetterQueue: sqs.Queue;
   public readonly thumbnailQueue: sqs.Queue;
+  public readonly alertsTopic: sns.Topic;
   public readonly backendService?: ecsPatterns.ApplicationLoadBalancedFargateService;
   public readonly frontendService?: ecsPatterns.ApplicationLoadBalancedFargateService;
 
   constructor(scope: Construct, id: string, props: CloudDriveStackProps = {}) {
     super(scope, id, props);
+
+    const retainData =
+      props.retainData ?? process.env.RETAIN_DATA === 'true';
+    const dataRemovalPolicy = retainData
+      ? cdk.RemovalPolicy.RETAIN
+      : cdk.RemovalPolicy.DESTROY;
+
+    const deployBackend =
+      props.deployBackend ?? process.env.DEPLOY_BACKEND === 'true';
+    const deployFrontend =
+      props.deployFrontend ?? process.env.DEPLOY_FRONTEND === 'true';
+
+    const certArn =
+      (props.certificateArn ?? process.env.ACM_CERTIFICATE_ARN ?? '').trim() ||
+      undefined;
+    const zoneId =
+      (props.hostedZoneId ?? process.env.HOSTED_ZONE_ID ?? '').trim() ||
+      undefined;
+    const zoneName =
+      (props.hostedZoneName ?? process.env.HOSTED_ZONE_NAME ?? '').trim() ||
+      undefined;
+    const apiDomain =
+      (props.apiDomainName ?? process.env.API_DOMAIN_NAME ?? '').trim() ||
+      undefined;
+    const frontendDomain =
+      (props.frontendDomainName ?? process.env.FRONTEND_DOMAIN_NAME ?? '').trim() ||
+      undefined;
+
+    const willHaveHttps = Boolean(
+      certArn || (zoneId && zoneName && (apiDomain || frontendDomain)),
+    );
+    const publicScheme = willHaveHttps ? 'https' : 'http';
+
+    const defaultCallbackUrls = apiDomain
+      ? [`${publicScheme}://${apiDomain}/auth/callback`]
+      : ['http://localhost:8080/auth/callback'];
+    const defaultLogoutUrls = frontendDomain
+      ? [`${publicScheme}://${frontendDomain}`]
+      : ['http://localhost:3000'];
 
     const domainPrefix =
       props.cognitoDomainPrefix ??
@@ -108,13 +165,17 @@ export class CloudDriveStack extends cdk.Stack {
 
     const callbackUrls =
       props.callbackUrls ??
-      parseCsvEnv(process.env.COGNITO_CALLBACK_URLS, [
-        'http://localhost:8080/auth/callback',
-      ]);
+      mergeUnique(
+        apiDomain ? [`${publicScheme}://${apiDomain}/auth/callback`] : [],
+        parseCsvEnv(process.env.COGNITO_CALLBACK_URLS, defaultCallbackUrls),
+      );
 
     const logoutUrls =
       props.logoutUrls ??
-      parseCsvEnv(process.env.COGNITO_LOGOUT_URLS, ['http://localhost:3000']);
+      mergeUnique(
+        frontendDomain ? [`${publicScheme}://${frontendDomain}`] : [],
+        parseCsvEnv(process.env.COGNITO_LOGOUT_URLS, defaultLogoutUrls),
+      );
 
     const googleClientId = props.googleClientId ?? process.env.GOOGLE_CLIENT_ID;
     const googleClientSecret =
@@ -192,7 +253,7 @@ export class CloudDriveStack extends cdk.Stack {
       lambdaTriggers: {
         preSignUp: this.preSignUpLambda,
       },
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      removalPolicy: dataRemovalPolicy,
     });
 
     this.userPoolDomain = this.userPool.addDomain('CloudDriveUserPoolDomain', {
@@ -287,7 +348,10 @@ export class CloudDriveStack extends cdk.Stack {
 
     const frontendOrigins =
       props.frontendOrigins ??
-      parseCsvEnv(process.env.FRONTEND_URL, logoutUrls);
+      mergeUnique(
+        frontendDomain ? [`${publicScheme}://${frontendDomain}`] : [],
+        parseCsvEnv(process.env.FRONTEND_URL, logoutUrls),
+      );
 
     this.filesBucket = new s3.Bucket(this, 'CloudDriveFilesBucket', {
       bucketName: props.filesBucketName ?? (process.env.S3_BUCKET_NAME || undefined),
@@ -313,8 +377,8 @@ export class CloudDriveStack extends cdk.Stack {
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
       ],
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
-      autoDeleteObjects: true,
+      removalPolicy: dataRemovalPolicy,
+      autoDeleteObjects: !retainData,
     });
 
     this.itemsTable = new dynamodb.TableV2(this, 'CloudDriveItemsTable', {
@@ -331,6 +395,9 @@ export class CloudDriveStack extends cdk.Stack {
         type: dynamodb.AttributeType.STRING,
       },
       timeToLiveAttribute: 'ttl',
+      pointInTimeRecoverySpecification: retainData
+        ? { pointInTimeRecoveryEnabled: true }
+        : undefined,
       globalSecondaryIndexes: [
         {
           indexName: 'GSI1',
@@ -357,7 +424,7 @@ export class CloudDriveStack extends cdk.Stack {
           projectionType: dynamodb.ProjectionType.ALL,
         },
       ],
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      removalPolicy: dataRemovalPolicy,
     });
 
     new cdk.CfnOutput(this, 'FilesBucketName', {
@@ -415,8 +482,49 @@ export class CloudDriveStack extends cdk.Stack {
       description: 'SQS queue ARN for asynchronous thumbnail generation',
     });
 
+    // SNS topic for CloudWatch alarm notifications (email / HTTPS webhook / AWS Chatbot)
+    this.alertsTopic = new sns.Topic(this, 'CloudDriveAlertsTopic', {
+      topicName: 'cloud-drive-alerts',
+      displayName: 'CloudDrive Operational Alerts',
+      enforceSSL: true,
+    });
+
+    const alarmEmails =
+      props.alarmEmails ?? parseCsvEnv(process.env.ALARM_NOTIFICATION_EMAILS, []);
+    for (const email of alarmEmails) {
+      this.alertsTopic.addSubscription(
+        new snsSubscriptions.EmailSubscription(email),
+      );
+    }
+
+    const alarmWebhookUrl = (
+      props.alarmWebhookUrl ??
+      process.env.ALARM_WEBHOOK_URL ??
+      ''
+    ).trim();
+    if (alarmWebhookUrl) {
+      if (!alarmWebhookUrl.startsWith('https://')) {
+        throw new Error(
+          'ALARM_WEBHOOK_URL (alarmWebhookUrl) must use https://',
+        );
+      }
+      this.alertsTopic.addSubscription(
+        new snsSubscriptions.UrlSubscription(alarmWebhookUrl, {
+          protocol: sns.SubscriptionProtocol.HTTPS,
+        }),
+      );
+    }
+
+    const snsAlarmAction = new cwActions.SnsAction(this.alertsTopic);
+
+    new cdk.CfnOutput(this, 'AlertsTopicArn', {
+      value: this.alertsTopic.topicArn,
+      description:
+        'SNS Topic ARN receiving CloudWatch alarm notifications (subscribe email, Slack/AWS Chatbot, or PagerDuty)',
+    });
+
     // Core CloudWatch observability alarms
-    new cloudwatch.Alarm(this, 'ThumbnailDLQDepthAlarm', {
+    const dlqAlarm = new cloudwatch.Alarm(this, 'ThumbnailDLQDepthAlarm', {
       alarmDescription:
         'Triggers when one or more failed thumbnail jobs land in the SQS Dead-Letter Queue.',
       metric:
@@ -428,8 +536,10 @@ export class CloudDriveStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    dlqAlarm.addAlarmAction(snsAlarmAction);
+    dlqAlarm.addOkAction(snsAlarmAction);
 
-    new cloudwatch.Alarm(this, 'PreSignUpLambdaErrorsAlarm', {
+    const preSignUpAlarm = new cloudwatch.Alarm(this, 'PreSignUpLambdaErrorsAlarm', {
       alarmDescription:
         'Triggers when the Cognito PreSignUp account-linking Lambda encounters execution errors.',
       metric: this.preSignUpLambda.metricErrors({
@@ -440,8 +550,10 @@ export class CloudDriveStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
+    preSignUpAlarm.addAlarmAction(snsAlarmAction);
+    preSignUpAlarm.addOkAction(snsAlarmAction);
 
-    new cloudwatch.Alarm(this, 'DynamoDBThrottleAlarm', {
+    const dynamoThrottleAlarm = new cloudwatch.Alarm(this, 'DynamoDBThrottleAlarm', {
       alarmDescription:
         'Triggers when DynamoDB throttles read or write requests on cloud-drive-items.',
       metric: new cloudwatch.Metric({
@@ -455,11 +567,8 @@ export class CloudDriveStack extends cdk.Stack {
       evaluationPeriods: 1,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
-
-    const deployBackend =
-      props.deployBackend ?? process.env.DEPLOY_BACKEND === 'true';
-    const deployFrontend =
-      props.deployFrontend ?? process.env.DEPLOY_FRONTEND === 'true';
+    dynamoThrottleAlarm.addAlarmAction(snsAlarmAction);
+    dynamoThrottleAlarm.addOkAction(snsAlarmAction);
 
     if (deployBackend) {
       const vpc = new ec2.Vpc(this, 'CloudDriveVpc', {
@@ -472,17 +581,6 @@ export class CloudDriveStack extends cdk.Stack {
         containerInsightsV2: ecs.ContainerInsights.ENABLED,
       });
 
-      const certArn = props.certificateArn ?? process.env.ACM_CERTIFICATE_ARN;
-      const certificate = certArn
-        ? acm.Certificate.fromCertificateArn(
-            this,
-            'CloudDriveCertificate',
-            certArn,
-          )
-        : undefined;
-
-      const zoneId = props.hostedZoneId ?? process.env.HOSTED_ZONE_ID;
-      const zoneName = props.hostedZoneName ?? process.env.HOSTED_ZONE_NAME;
       const domainZone =
         zoneId && zoneName
           ? route53.HostedZone.fromHostedZoneAttributes(
@@ -492,9 +590,26 @@ export class CloudDriveStack extends cdk.Stack {
             )
           : undefined;
 
-      const apiDomain = props.apiDomainName ?? process.env.API_DOMAIN_NAME;
-      const frontendDomain =
-        props.frontendDomainName ?? process.env.FRONTEND_DOMAIN_NAME;
+      let certificate: acm.ICertificate | undefined;
+      if (certArn) {
+        certificate = acm.Certificate.fromCertificateArn(
+          this,
+          'CloudDriveCertificate',
+          certArn,
+        );
+      } else if (domainZone && (apiDomain || frontendDomain)) {
+        const primaryDomain = frontendDomain ?? apiDomain!;
+        const altNames =
+          frontendDomain && apiDomain && apiDomain !== frontendDomain
+            ? [apiDomain]
+            : undefined;
+        certificate = new acm.Certificate(this, 'CloudDriveManagedCertificate', {
+          domainName: primaryDomain,
+          subjectAlternativeNames: altNames,
+          validation: acm.CertificateValidation.fromDns(domainZone),
+        });
+      }
+
       const isHttps = Boolean(certificate);
       const frontendPublicUrl = frontendDomain
         ? `${isHttps ? 'https' : 'http'}://${frontendDomain}`
@@ -576,7 +691,7 @@ export class CloudDriveStack extends cdk.Stack {
         }),
       );
 
-      new cloudwatch.Alarm(this, 'BackendAlb5xxAlarm', {
+      const alb5xxAlarm = new cloudwatch.Alarm(this, 'BackendAlb5xxAlarm', {
         alarmDescription:
           'Triggers when the CloudDrive Go backend returns 5+ HTTP 5xx responses within 5 minutes.',
         metric: this.backendService.loadBalancer.metrics.httpCodeTarget(
@@ -587,6 +702,8 @@ export class CloudDriveStack extends cdk.Stack {
         evaluationPeriods: 1,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
+      alb5xxAlarm.addAlarmAction(snsAlarmAction);
+      alb5xxAlarm.addOkAction(snsAlarmAction);
 
       const resolvedBackendUrl =
         backendPublicUrl ??
@@ -665,4 +782,18 @@ function parseCsvEnv(value: string | undefined, fallback: string[]): string[] {
     .filter(Boolean);
 
   return parsed.length > 0 ? parsed : fallback;
+}
+
+function mergeUnique(...lists: string[][]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        result.push(item);
+      }
+    }
+  }
+  return result;
 }
