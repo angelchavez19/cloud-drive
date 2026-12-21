@@ -13,7 +13,18 @@ async function main() {
     stdio: "inherit",
   });
 
-  await setupCognitoLocal();
+  try {
+    await setupCognitoLocal();
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || err);
+    if (msg.includes("not included within your LocalStack license")) {
+      console.warn(
+        "[setup] Skipping LocalStack Cognito provisioning (cognito-idp requires LocalStack Pro). Continuing with S3, DynamoDB, and SQS...",
+      );
+    } else {
+      throw err;
+    }
+  }
   await setupStorageLocal();
 
   console.log('[setup] All set! Run "pnpm dev" to start the Go backend and Next.js frontend.');
