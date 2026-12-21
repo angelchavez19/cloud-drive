@@ -11,6 +11,7 @@
     "dev:web": "turbo run dev",
     "build": "turbo run build && go -C backend build ./...",
     "test": "turbo run test && go -C backend test ./...",
+    "test:e2e:local": "node scripts/e2e-local.mjs",
     "format": "turbo run format && gofmt -w backend",
     "lint": "turbo run lint",
     "check": "turbo run check && go -C backend vet ./...",
