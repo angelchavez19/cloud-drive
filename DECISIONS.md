@@ -121,3 +121,27 @@ Generating thumbnails for arbitrary binaries (`.exe`, `.dmg`, `.iso`, `.zip`, `.
 - **No N+1 requests**: `GET /api/items` embeds a short-lived (15 min) presigned `thumbnailUrl` directly on items where `thumbnailStatus == READY`, so Grid View renders all thumbnails in parallel immediately.
 - **Idempotency**: SQS delivers *at-least-once*. The processor skips work if `thumbnailStatus == READY` already exists for the item.
 - **Cleanup**: `DeleteItemPermanently` and `EmptyTrash` also delete `thumbnailKey` from S3 so no orphaned thumbnails remain.
+
+---
+
+## ADR-005: Multi-Instance Security State Persistence in DynamoDB with TTL
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-20
+
+### Context
+Initially, OAuth step-up password setup tokens (`PasswordSetupStore`) and authentication rate limits (`RateLimiter`) lived in Go process memory. Under horizontal scaling (multiple ECS/App Runner replicas behind a load balancer), an OAuth callback hitting Instance A followed by `POST /auth/password/setup` hitting Instance B would fail, and rate limits would be split per replica.
+
+### Decision
+Reuse the existing `cloud-drive-items` DynamoDB table with **`timeToLiveAttribute: "ttl"`** enabled in CDK and LocalStack (avoiding Redis/ElastiCache):
+
+1. **Step-up password setup tokens (`PWSETUP#<sha256(token)>`, `SK = META`)**:
+   - Raw tokens are hashed with SHA-256 before storage so read access to DynamoDB cannot hijack an active token.
+   - `Consume` executes an atomic conditional `DeleteItem` (`ReturnValues: "ALL_OLD"`, asserting `attribute_exists(PK) AND expiresAt >= :now AND #sub = :sub AND email = :email`), guaranteeing strict single-use semantics even under concurrent requests across multiple replicas.
+   - Application-level timestamp checks enforce exact 5-minute expiry; DynamoDB `ttl` garbage-collects abandoned tokens automatically.
+2. **Distributed fixed-window rate limiter (`RATELIMIT#<action>:<ip>`, `SK = W#<windowBucket>`)**:
+   - `Allow` executes an atomic conditional `UpdateItem` (`ADD #count :one` conditioned on `attribute_not_exists(#count) OR #count < :limit`) with `ttl` set to window end + 60 seconds.
+   - If DynamoDB is transiently unreachable, the limiter logs a warning and falls back to a local in-memory limiter so auth endpoints remain fail-safe.
+
+### Consequences
+- Backend replicas become completely stateless while preserving strict single-use step-up security and consistent rate limiting, with zero extra infrastructure or idle cost.
