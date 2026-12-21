@@ -45,3 +45,50 @@ jobs:
         run: pnpm --filter ./aws/cloud-drive build
       - name: Next.js production build
         run: pnpm --filter web build
+
+  e2e-localstack:
+    name: E2E (LocalStack API + Playwright Browser)
+    runs-on: ubuntu-latest
+    services:
+      localstack:
+        image: localstack/localstack:3.8
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: s3,dynamodb,sqs
+          AWS_DEFAULT_REGION: us-east-1
+        options: >-
+          --health-cmd "curl -sf http://localhost:4566/_localstack/health"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: backend/go.mod
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run live LocalStack API, S3, DynamoDB & SQS E2E suite
+        run: pnpm test:e2e:local
+      - name: Install Playwright Chromium
+        run: pnpm --filter web exec playwright install --with-deps chromium
+      - name: Build Next.js for browser E2E
+        run: pnpm --filter web build
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8080
+      - name: Run Playwright browser E2E against LocalStack
+        run: pnpm test:e2e:browser
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/web/playwright-report/
+          retention-days: 7
