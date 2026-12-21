@@ -52,11 +52,20 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handl
 	mux.Handle("GET /api/items/{id}/shares", wrap(h.HandleListItemShares))
 	mux.Handle("DELETE /api/shares/{token}", wrap(h.HandleRevokeShare))
 
+	mux.Handle("GET /api/items/{id}/collaborators", wrap(h.HandleListCollaborators))
+	mux.Handle("POST /api/items/{id}/collaborators", wrap(h.HandleGrantCollaborator))
+	mux.Handle("DELETE /api/items/{id}/collaborators/{email}", wrap(h.HandleRevokeCollaborator))
+
+	mux.Handle("GET /api/shared-with-me", wrap(h.HandleListSharedWithMe))
+	mux.Handle("GET /api/shared/{ownerSub}/{id}/download-url", wrap(h.HandleSharedDownloadURL))
+	mux.Handle("PATCH /api/shared/{ownerSub}/{id}", wrap(h.HandleUpdateSharedItem))
+
 	mux.Handle("GET /api/storage/quota", wrap(h.HandleQuota))
 
 	// Public share endpoints (no authentication required)
 	mux.HandleFunc("GET /api/public/shares/{token}", h.HandlePublicShareInfo)
 	mux.HandleFunc("GET /api/public/shares/{token}/download-url", h.HandlePublicShareDownloadURL)
+	mux.HandleFunc("POST /api/public/shares/{token}/download-url", h.HandlePublicShareDownloadURL)
 }
 
 func (h *Handler) HandleListItems(w http.ResponseWriter, r *http.Request) {
@@ -282,7 +291,8 @@ func (h *Handler) HandleCreateShare(w http.ResponseWriter, r *http.Request) {
 
 	itemID := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		ExpiresInHours int `json:"expiresInHours"`
+		ExpiresInHours int    `json:"expiresInHours"`
+		Password       string `json:"password"`
 	}
 	if r.ContentLength > 0 {
 		if !decodeJSON(w, r, &body) {
@@ -290,7 +300,7 @@ func (h *Handler) HandleCreateShare(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	share, err := h.service.CreateShareLink(r.Context(), user.Sub, itemID, body.ExpiresInHours)
+	share, err := h.service.CreateShareLink(r.Context(), user.Sub, itemID, body.ExpiresInHours, body.Password)
 	if err != nil {
 		h.writeDriveError(w, err)
 		return
@@ -356,7 +366,25 @@ func (h *Handler) HandlePublicShareDownloadURL(w http.ResponseWriter, r *http.Re
 
 	token := strings.TrimSpace(r.PathValue("token"))
 	disposition := strings.TrimSpace(r.URL.Query().Get("disposition"))
-	res, err := h.service.GetPublicShareDownloadURL(r.Context(), token, disposition)
+	password := ""
+
+	if r.Method == http.MethodPost {
+		var body struct {
+			Password    string `json:"password"`
+			Disposition string `json:"disposition"`
+		}
+		if r.ContentLength > 0 {
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+		}
+		password = body.Password
+		if body.Disposition != "" {
+			disposition = body.Disposition
+		}
+	}
+
+	res, err := h.service.GetPublicShareDownloadURL(r.Context(), token, disposition, password)
 	if err != nil {
 		h.writeDriveError(w, err)
 		return
@@ -414,6 +442,12 @@ func (h *Handler) writeDriveError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"code": "file_too_large", "message": err.Error()})
 	case errors.Is(err, ErrQuotaExceeded):
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"code": "quota_exceeded", "message": err.Error()})
+	case errors.Is(err, ErrSharePasswordRequired):
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": "password_required", "message": err.Error()})
+	case errors.Is(err, ErrInvalidSharePassword):
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": "invalid_password", "message": err.Error()})
+	case errors.Is(err, ErrForbidden):
+		writeJSON(w, http.StatusForbidden, map[string]any{"code": "forbidden", "message": err.Error()})
 	case errors.Is(err, ErrUploadNotFound):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"code": "upload_not_found", "message": err.Error()})
 	default:

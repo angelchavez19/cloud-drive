@@ -1,0 +1,343 @@
+package drive
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/mail"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	pbkdf2Iterations = 120_000
+	pbkdf2KeyLen     = 32
+	pbkdf2SaltLen    = 16
+)
+
+func hashSharePassword(password string) (string, error) {
+	salt := make([]byte, pbkdf2SaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	dk := pbkdf2HMACSHA256([]byte(password), salt, pbkdf2Iterations, pbkdf2KeyLen)
+	return fmt.Sprintf(
+		"pbkdf2_sha256$%d$%s$%s",
+		pbkdf2Iterations,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(dk),
+	), nil
+}
+
+func verifySharePassword(password, encoded string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2_sha256" {
+		return false
+	}
+	iters, err := strconv.Atoi(parts[1])
+	if err != nil || iters < 10_000 {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[2])
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	expected, err := base64.RawStdEncoding.DecodeString(parts[3])
+	if err != nil || len(expected) == 0 {
+		return false
+	}
+	actual := pbkdf2HMACSHA256([]byte(password), salt, iters, len(expected))
+	return subtle.ConstantTimeCompare(actual, expected) == 1
+}
+
+// pbkdf2HMACSHA256 implements RFC 2898 PBKDF2-HMAC-SHA256 using Go stdlib only.
+func pbkdf2HMACSHA256(password, salt []byte, iter, keyLen int) []byte {
+	hashLen := sha256.Size
+	numBlocks := (keyLen + hashLen - 1) / hashLen
+	dk := make([]byte, 0, numBlocks*hashLen)
+
+	var blockBuf [4]byte
+	for block := 1; block <= numBlocks; block++ {
+		mac := hmac.New(sha256.New, password)
+		mac.Write(salt)
+		binary.BigEndian.PutUint32(blockBuf[:], uint32(block))
+		mac.Write(blockBuf[:])
+		u := mac.Sum(nil)
+
+		t := make([]byte, len(u))
+		copy(t, u)
+		for i := 2; i <= iter; i++ {
+			mac.Reset()
+			mac.Write(u)
+			u = mac.Sum(u[:0])
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:keyLen]
+}
+
+func normalizeCollaboratorEmail(raw string) (string, error) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	if email == "" || len(email) > 254 {
+		return "", errors.New("valid recipient email is required")
+	}
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email {
+		return "", errors.New("valid recipient email is required")
+	}
+	at := strings.LastIndex(email, "@")
+	if at <= 0 || at == len(email)-1 || !strings.Contains(email[at+1:], ".") {
+		return "", errors.New("valid recipient email is required")
+	}
+	return email, nil
+}
+
+func (s *Service) GrantCollaborator(ctx context.Context, ownerSub, ownerEmail, itemID, rawRecipientEmail, role string) (CollaboratorGrant, error) {
+	recipient, err := normalizeCollaboratorEmail(rawRecipientEmail)
+	if err != nil {
+		return CollaboratorGrant{}, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+	}
+	if strings.EqualFold(recipient, strings.TrimSpace(ownerEmail)) {
+		return CollaboratorGrant{}, fmt.Errorf("%w: you cannot share a file with yourself", ErrInvalidInput)
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role != RoleViewer && role != RoleEditor {
+		return CollaboratorGrant{}, fmt.Errorf("%w: role must be 'viewer' or 'editor'", ErrInvalidInput)
+	}
+
+	item, ok, err := s.store.GetItem(ctx, ownerSub, itemID)
+	if err != nil {
+		return CollaboratorGrant{}, err
+	}
+	if !ok || item.Status != StatusActive {
+		return CollaboratorGrant{}, ErrNotFound
+	}
+	if item.Type != ItemTypeFile {
+		return CollaboratorGrant{}, ErrNotAFile
+	}
+
+	now := s.nowFunc().UTC().Format(time.RFC3339)
+	createdAt := now
+	if existing, found, err := s.store.GetCollaboratorGrant(ctx, ownerSub, itemID, recipient); err == nil && found && existing.CreatedAt != "" {
+		createdAt = existing.CreatedAt
+	}
+
+	grant := CollaboratorGrant{
+		OwnerSub:       ownerSub,
+		OwnerEmail:     strings.ToLower(strings.TrimSpace(ownerEmail)),
+		ItemID:         item.ID,
+		RecipientEmail: recipient,
+		Role:           role,
+		CreatedAt:      createdAt,
+		UpdatedAt:      now,
+	}
+	if err := s.store.PutCollaboratorGrant(ctx, grant); err != nil {
+		return CollaboratorGrant{}, err
+	}
+	return grant, nil
+}
+
+func (s *Service) ListItemCollaborators(ctx context.Context, ownerSub, itemID string) ([]CollaboratorGrant, error) {
+	item, ok, err := s.store.GetItem(ctx, ownerSub, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || item.Status != StatusActive {
+		return nil, ErrNotFound
+	}
+	return s.store.ListCollaboratorsForItem(ctx, ownerSub, itemID)
+}
+
+func (s *Service) RevokeCollaborator(ctx context.Context, ownerSub, itemID, rawRecipientEmail string) error {
+	recipient, err := normalizeCollaboratorEmail(rawRecipientEmail)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+	}
+	if _, ok, err := s.store.GetItem(ctx, ownerSub, itemID); err != nil {
+		return err
+	} else if !ok {
+		return ErrNotFound
+	}
+	return s.store.DeleteCollaboratorGrant(ctx, ownerSub, itemID, recipient)
+}
+
+func (s *Service) ListSharedWithMe(ctx context.Context, recipientEmail string, emailVerified bool) ([]SharedWithMeItem, error) {
+	if !emailVerified || strings.TrimSpace(recipientEmail) == "" {
+		return []SharedWithMeItem{}, nil
+	}
+
+	grants, err := s.store.ListGrantsForRecipient(ctx, recipientEmail)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]SharedWithMeItem, 0, len(grants))
+	for _, g := range grants {
+		item, ok, err := s.store.GetItem(ctx, g.OwnerSub, g.ItemID)
+		if err != nil || !ok || item.Type != ItemTypeFile || item.Status != StatusActive {
+			continue
+		}
+		if item.ThumbnailStatus == ThumbnailStatusReady && item.ThumbnailKey != "" {
+			if signed, err := s.s3.PresignGetObject(item.ThumbnailKey, "inline", "image/jpeg", thumbnailPresignTTL); err == nil {
+				item.ThumbnailURL = signed
+			}
+		}
+		out = append(out, SharedWithMeItem{
+			OwnerSub:   g.OwnerSub,
+			OwnerEmail: g.OwnerEmail,
+			Role:       g.Role,
+			SharedAt:   g.CreatedAt,
+			Item:       item,
+		})
+	}
+	return out, nil
+}
+
+func (s *Service) GetSharedDownloadURL(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, itemID, disposition string) (DownloadURLResult, error) {
+	if !emailVerified || strings.TrimSpace(recipientEmail) == "" {
+		return DownloadURLResult{}, ErrForbidden
+	}
+	if _, ok, err := s.store.GetCollaboratorGrant(ctx, ownerSub, itemID, recipientEmail); err != nil {
+		return DownloadURLResult{}, err
+	} else if !ok {
+		return DownloadURLResult{}, ErrNotFound
+	}
+	return s.GetDownloadURL(ctx, ownerSub, itemID, disposition)
+}
+
+func (s *Service) UpdateSharedItem(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, itemID, newName string) (Item, error) {
+	if !emailVerified || strings.TrimSpace(recipientEmail) == "" {
+		return Item{}, ErrForbidden
+	}
+	grant, ok, err := s.store.GetCollaboratorGrant(ctx, ownerSub, itemID, recipientEmail)
+	if err != nil {
+		return Item{}, err
+	}
+	if !ok {
+		return Item{}, ErrNotFound
+	}
+	if grant.Role != RoleEditor {
+		return Item{}, ErrForbidden
+	}
+	return s.UpdateItem(ctx, ownerSub, itemID, &newName, nil)
+}
+
+func (s *Service) deleteCollaboratorsForItemBestEffort(ctx context.Context, ownerSub, itemID string) {
+	grants, err := s.store.ListCollaboratorsForItem(ctx, ownerSub, itemID)
+	if err != nil {
+		return
+	}
+	for _, g := range grants {
+		_ = s.store.DeleteCollaboratorGrant(ctx, ownerSub, itemID, g.RecipientEmail)
+	}
+}
+
+func (h *Handler) HandleListCollaborators(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, false)
+	if !ok {
+		return
+	}
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	grants, err := h.service.ListItemCollaborators(r.Context(), user.Sub, itemID)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"collaborators": grants})
+}
+
+func (h *Handler) HandleGrantCollaborator(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, true)
+	if !ok {
+		return
+	}
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		Email string `json:"email"`
+		Role  string `json:"role"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	grant, err := h.service.GrantCollaborator(r.Context(), user.Sub, user.Email, itemID, body.Email, body.Role)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"collaborator": grant})
+}
+
+func (h *Handler) HandleRevokeCollaborator(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, true)
+	if !ok {
+		return
+	}
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	email := strings.TrimSpace(r.PathValue("email"))
+	if err := h.service.RevokeCollaborator(r.Context(), user.Sub, itemID, email); err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
+}
+
+func (h *Handler) HandleListSharedWithMe(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, false)
+	if !ok {
+		return
+	}
+	items, err := h.service.ListSharedWithMe(r.Context(), user.Email, user.EmailVerified)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) HandleSharedDownloadURL(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, false)
+	if !ok {
+		return
+	}
+	ownerSub := strings.TrimSpace(r.PathValue("ownerSub"))
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	disposition := strings.TrimSpace(r.URL.Query().Get("disposition"))
+	res, err := h.service.GetSharedDownloadURL(r.Context(), user.Email, user.EmailVerified, ownerSub, itemID, disposition)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) HandleUpdateSharedItem(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, true)
+	if !ok {
+		return
+	}
+	ownerSub := strings.TrimSpace(r.PathValue("ownerSub"))
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		Name string `json:"name"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	item, err := h.service.UpdateSharedItem(r.Context(), user.Email, user.EmailVerified, ownerSub, itemID, body.Name)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"item": item})
+}

@@ -426,6 +426,127 @@ func TestMultipartUploadCompleteAndAbortFlows(t *testing.T) {
 	}
 }
 
+func TestPasswordProtectedShareAndEmailCollaboratorRoles(t *testing.T) {
+	env := newMockDriveEnv(t, 1024*1024, 10*1024*1024)
+	defer env.Close()
+
+	// Upload file as user-a (user-a@example.com)
+	payload := []byte("confidential roadmap")
+	initRec := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"parentId": RootFolderID,
+		"name":     "roadmap.txt",
+		"mimeType": "text/plain",
+		"size":     len(payload),
+	})
+	var initResp UploadInitResult
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	putReq, _ := http.NewRequest(http.MethodPut, initResp.UploadURL, bytes.NewReader(payload))
+	putReq.Header.Set("Content-Type", "text/plain")
+	resp, _ := env.server.Client().Do(putReq)
+	resp.Body.Close()
+	env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/complete", nil)
+
+	// 1. Password-protected public share link
+	pwShareRec := env.doJSON("user-a", http.MethodPost, "/api/items/"+initResp.Item.ID+"/share", map[string]any{
+		"expiresInHours": 24,
+		"password":       "TopSecret99",
+	})
+	if pwShareRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating password share, got %d: %s", pwShareRec.Code, pwShareRec.Body.String())
+	}
+	var pwShareResp struct {
+		Share ShareLink `json:"share"`
+	}
+	_ = json.Unmarshal(pwShareRec.Body.Bytes(), &pwShareResp)
+	if !pwShareResp.Share.HasPassword {
+		t.Fatalf("expected hasPassword=true on password-protected share")
+	}
+
+	// GET without password -> 401 password_required
+	noPwRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(noPwRec, httptest.NewRequest(http.MethodGet, "/api/public/shares/"+pwShareResp.Share.Token+"/download-url", nil))
+	if noPwRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without share password, got %d", noPwRec.Code)
+	}
+
+	// POST with wrong password -> 401 invalid_password
+	wrongPwBody, _ := json.Marshal(map[string]string{"password": "wrong"})
+	wrongPwReq := httptest.NewRequest(http.MethodPost, "/api/public/shares/"+pwShareResp.Share.Token+"/download-url", bytes.NewReader(wrongPwBody))
+	wrongPwReq.Header.Set("Content-Type", "application/json")
+	wrongPwRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(wrongPwRec, wrongPwReq)
+	if wrongPwRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong share password, got %d", wrongPwRec.Code)
+	}
+
+	// POST with right password -> 200 presigned URL
+	goodPwBody, _ := json.Marshal(map[string]string{"password": "TopSecret99", "disposition": "inline"})
+	goodPwReq := httptest.NewRequest(http.MethodPost, "/api/public/shares/"+pwShareResp.Share.Token+"/download-url", bytes.NewReader(goodPwBody))
+	goodPwReq.Header.Set("Content-Type", "application/json")
+	goodPwRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(goodPwRec, goodPwReq)
+	if goodPwRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid share password, got %d: %s", goodPwRec.Code, goodPwRec.Body.String())
+	}
+
+	// 2. Grant viewer access to user-b@example.com
+	grantRec := env.doJSON("user-a", http.MethodPost, "/api/items/"+initResp.Item.ID+"/collaborators", map[string]string{
+		"email": "user-b@example.com",
+		"role":  RoleViewer,
+	})
+	if grantRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 granting viewer collaborator, got %d: %s", grantRec.Code, grantRec.Body.String())
+	}
+
+	// user-b sees the file in /api/shared-with-me and can download it
+	swmRec := env.doJSON("user-b", http.MethodGet, "/api/shared-with-me", nil)
+	if swmRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on shared-with-me, got %d", swmRec.Code)
+	}
+	var swmResp struct {
+		Items []SharedWithMeItem `json:"items"`
+	}
+	_ = json.Unmarshal(swmRec.Body.Bytes(), &swmResp)
+	if len(swmResp.Items) != 1 || swmResp.Items[0].Role != RoleViewer || swmResp.Items[0].Item.Name != "roadmap.txt" {
+		t.Fatalf("unexpected shared-with-me items: %+v", swmResp.Items)
+	}
+
+	dlSharedRec := env.doJSON("user-b", http.MethodGet, "/api/shared/user-a/"+initResp.Item.ID+"/download-url", nil)
+	if dlSharedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 downloading shared file as viewer, got %d", dlSharedRec.Code)
+	}
+
+	// Viewer CANNOT rename (403 Forbidden)
+	viewerRenameRec := env.doJSON("user-b", http.MethodPatch, "/api/shared/user-a/"+initResp.Item.ID, map[string]string{
+		"name": "hacked.txt",
+	})
+	if viewerRenameRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when viewer tries to rename, got %d", viewerRenameRec.Code)
+	}
+
+	// Upgrade user-b to editor -> rename succeeds!
+	env.doJSON("user-a", http.MethodPost, "/api/items/"+initResp.Item.ID+"/collaborators", map[string]string{
+		"email": "user-b@example.com",
+		"role":  RoleEditor,
+	})
+	editorRenameRec := env.doJSON("user-b", http.MethodPatch, "/api/shared/user-a/"+initResp.Item.ID, map[string]string{
+		"name": "roadmap-v2.txt",
+	})
+	if editorRenameRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when editor renames shared file, got %d: %s", editorRenameRec.Code, editorRenameRec.Body.String())
+	}
+
+	// Revoke user-b access -> download returns 404
+	revokeRec := env.doJSON("user-a", http.MethodDelete, "/api/items/"+initResp.Item.ID+"/collaborators/user-b@example.com", nil)
+	if revokeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 revoking collaborator, got %d", revokeRec.Code)
+	}
+	afterRevokeDL := env.doJSON("user-b", http.MethodGet, "/api/shared/user-a/"+initResp.Item.ID+"/download-url", nil)
+	if afterRevokeDL.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after collaborator revoked, got %d", afterRevokeDL.Code)
+	}
+}
+
 // --- In-Memory DynamoDB + S3 Mock Server ---
 
 type mockDriveEnv struct {
@@ -496,8 +617,9 @@ func newMockDriveEnv(t *testing.T, maxUpload, quotaLimit int64) *mockDriveEnv {
 				return
 			}
 			ctx := auth.WithUser(r.Context(), &auth.User{
-				Sub:   sub,
-				Email: sub + "@example.com",
+				Sub:           sub,
+				Email:         sub + "@example.com",
+				EmailVerified: true,
 			})
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

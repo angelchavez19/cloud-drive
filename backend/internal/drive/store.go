@@ -265,6 +265,9 @@ func (s *Store) PutShareLink(ctx context.Context, share ShareLink) error {
 	if share.ExpiresAt != "" {
 		attrs["expiresAt"] = awsclient.S(share.ExpiresAt)
 	}
+	if share.PasswordHash != "" {
+		attrs["passwordHash"] = awsclient.S(share.PasswordHash)
+	}
 	return s.db.PutItem(ctx, attrs, "")
 }
 
@@ -305,11 +308,112 @@ func (s *Store) DeleteShareLink(ctx context.Context, token string) error {
 }
 
 func attrsToShareLink(attrs map[string]awsclient.AttrValue) ShareLink {
+	pwHash := awsclient.GetS(attrs, "passwordHash")
 	return ShareLink{
-		Token:     awsclient.GetS(attrs, "shareToken"),
-		OwnerSub:  awsclient.GetS(attrs, "ownerSub"),
-		ItemID:    awsclient.GetS(attrs, "itemId"),
-		CreatedAt: awsclient.GetS(attrs, "createdAt"),
-		ExpiresAt: awsclient.GetS(attrs, "expiresAt"),
+		Token:        awsclient.GetS(attrs, "shareToken"),
+		OwnerSub:     awsclient.GetS(attrs, "ownerSub"),
+		ItemID:       awsclient.GetS(attrs, "itemId"),
+		HasPassword:  pwHash != "",
+		PasswordHash: pwHash,
+		CreatedAt:    awsclient.GetS(attrs, "createdAt"),
+		ExpiresAt:    awsclient.GetS(attrs, "expiresAt"),
+	}
+}
+
+func grantPK(ownerSub, itemID string) string {
+	return "GRANT#" + ownerSub + "#" + itemID
+}
+
+func grantSK(recipientEmail string) string {
+	return "EMAIL#" + strings.ToLower(strings.TrimSpace(recipientEmail))
+}
+
+func sharedWithGSI1PK(recipientEmail string) string {
+	return "SHARED_WITH#" + strings.ToLower(strings.TrimSpace(recipientEmail))
+}
+
+func (s *Store) PutCollaboratorGrant(ctx context.Context, grant CollaboratorGrant) error {
+	recipient := strings.ToLower(strings.TrimSpace(grant.RecipientEmail))
+	attrs := map[string]awsclient.AttrValue{
+		"PK":             awsclient.S(grantPK(grant.OwnerSub, grant.ItemID)),
+		"SK":             awsclient.S(grantSK(recipient)),
+		"GSI1PK":         awsclient.S(sharedWithGSI1PK(recipient)),
+		"GSI1SK":         awsclient.S(grant.CreatedAt + "#" + grant.OwnerSub + "#" + grant.ItemID),
+		"ownerSub":       awsclient.S(grant.OwnerSub),
+		"ownerEmail":     awsclient.S(strings.ToLower(strings.TrimSpace(grant.OwnerEmail))),
+		"itemId":         awsclient.S(grant.ItemID),
+		"recipientEmail": awsclient.S(recipient),
+		"role":           awsclient.S(grant.Role),
+		"createdAt":      awsclient.S(grant.CreatedAt),
+		"updatedAt":      awsclient.S(grant.UpdatedAt),
+	}
+	return s.db.PutItem(ctx, attrs, "")
+}
+
+func (s *Store) GetCollaboratorGrant(ctx context.Context, ownerSub, itemID, recipientEmail string) (CollaboratorGrant, bool, error) {
+	raw, ok, err := s.db.GetItem(ctx, map[string]awsclient.AttrValue{
+		"PK": awsclient.S(grantPK(ownerSub, itemID)),
+		"SK": awsclient.S(grantSK(recipientEmail)),
+	})
+	if err != nil || !ok {
+		return CollaboratorGrant{}, ok, err
+	}
+	return attrsToCollaboratorGrant(raw), true, nil
+}
+
+func (s *Store) ListCollaboratorsForItem(ctx context.Context, ownerSub, itemID string) ([]CollaboratorGrant, error) {
+	rows, err := s.db.Query(ctx, awsclient.QueryInput{
+		KeyConditionExpression: "PK = :pk",
+		ExpressionAttributeValues: map[string]awsclient.AttrValue{
+			":pk": awsclient.S(grantPK(ownerSub, itemID)),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	grants := make([]CollaboratorGrant, 0, len(rows))
+	for _, row := range rows {
+		grants = append(grants, attrsToCollaboratorGrant(row))
+	}
+	return grants, nil
+}
+
+func (s *Store) ListGrantsForRecipient(ctx context.Context, recipientEmail string) ([]CollaboratorGrant, error) {
+	forward := false
+	rows, err := s.db.Query(ctx, awsclient.QueryInput{
+		IndexName:              "GSI1",
+		KeyConditionExpression: "GSI1PK = :pk",
+		ExpressionAttributeValues: map[string]awsclient.AttrValue{
+			":pk": awsclient.S(sharedWithGSI1PK(recipientEmail)),
+		},
+		ScanIndexForward: &forward,
+		Limit:            200,
+	})
+	if err != nil {
+		return nil, err
+	}
+	grants := make([]CollaboratorGrant, 0, len(rows))
+	for _, row := range rows {
+		grants = append(grants, attrsToCollaboratorGrant(row))
+	}
+	return grants, nil
+}
+
+func (s *Store) DeleteCollaboratorGrant(ctx context.Context, ownerSub, itemID, recipientEmail string) error {
+	return s.db.DeleteItem(ctx, map[string]awsclient.AttrValue{
+		"PK": awsclient.S(grantPK(ownerSub, itemID)),
+		"SK": awsclient.S(grantSK(recipientEmail)),
+	})
+}
+
+func attrsToCollaboratorGrant(attrs map[string]awsclient.AttrValue) CollaboratorGrant {
+	return CollaboratorGrant{
+		OwnerSub:       awsclient.GetS(attrs, "ownerSub"),
+		OwnerEmail:     awsclient.GetS(attrs, "ownerEmail"),
+		ItemID:         awsclient.GetS(attrs, "itemId"),
+		RecipientEmail: awsclient.GetS(attrs, "recipientEmail"),
+		Role:           awsclient.GetS(attrs, "role"),
+		CreatedAt:      awsclient.GetS(attrs, "createdAt"),
+		UpdatedAt:      awsclient.GetS(attrs, "updatedAt"),
 	}
 }

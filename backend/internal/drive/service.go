@@ -564,6 +564,7 @@ func (s *Service) DeleteItemPermanently(ctx context.Context, userSub, itemID str
 				_ = s.s3.DeleteObject(ctx, node.ThumbnailKey)
 			}
 			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
+			s.deleteCollaboratorsForItemBestEffort(ctx, userSub, node.ID)
 			if node.Status != StatusPending {
 				freedBytes += node.Size
 				deletedFiles++
@@ -598,6 +599,7 @@ func (s *Service) EmptyTrash(ctx context.Context, userSub string) (int, error) {
 				_ = s.s3.DeleteObject(ctx, node.ThumbnailKey)
 			}
 			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
+			s.deleteCollaboratorsForItemBestEffort(ctx, userSub, node.ID)
 			freedBytes += node.Size
 			deletedFiles++
 		}
@@ -816,7 +818,7 @@ func (s *Service) isShareExpired(share ShareLink) bool {
 	return s.nowFunc().UTC().After(exp)
 }
 
-func (s *Service) CreateShareLink(ctx context.Context, userSub, itemID string, expiresInHours int) (ShareLink, error) {
+func (s *Service) CreateShareLink(ctx context.Context, userSub, itemID string, expiresInHours int, password string) (ShareLink, error) {
 	item, ok, err := s.store.GetItem(ctx, userSub, itemID)
 	if err != nil {
 		return ShareLink{}, err
@@ -831,6 +833,17 @@ func (s *Service) CreateShareLink(ctx context.Context, userSub, itemID string, e
 		return ShareLink{}, fmt.Errorf("%w: expiresInHours must be between 0 and 8760", ErrInvalidInput)
 	}
 
+	var pwHash string
+	if password != "" {
+		if len(password) < 4 || len(password) > 128 {
+			return ShareLink{}, fmt.Errorf("%w: share password must be between 4 and 128 characters", ErrInvalidInput)
+		}
+		pwHash, err = hashSharePassword(password)
+		if err != nil {
+			return ShareLink{}, err
+		}
+	}
+
 	token, err := generateShareToken()
 	if err != nil {
 		return ShareLink{}, err
@@ -838,11 +851,13 @@ func (s *Service) CreateShareLink(ctx context.Context, userSub, itemID string, e
 
 	now := s.nowFunc().UTC()
 	share := ShareLink{
-		Token:     token,
-		OwnerSub:  userSub,
-		ItemID:    item.ID,
-		URL:       s.shareURL(token),
-		CreatedAt: now.Format(time.RFC3339),
+		Token:        token,
+		OwnerSub:     userSub,
+		ItemID:       item.ID,
+		URL:          s.shareURL(token),
+		HasPassword:  pwHash != "",
+		PasswordHash: pwHash,
+		CreatedAt:    now.Format(time.RFC3339),
 	}
 	if expiresInHours > 0 {
 		share.ExpiresAt = now.Add(time.Duration(expiresInHours) * time.Hour).Format(time.RFC3339)
@@ -897,19 +912,28 @@ func (s *Service) GetPublicShare(ctx context.Context, token string) (PublicShare
 		return PublicShareFile{}, err
 	}
 	return PublicShareFile{
-		Token:     share.Token,
-		Name:      item.Name,
-		MimeType:  item.MimeType,
-		Size:      item.Size,
-		UpdatedAt: item.UpdatedAt,
-		ExpiresAt: share.ExpiresAt,
+		Token:       share.Token,
+		Name:        item.Name,
+		MimeType:    item.MimeType,
+		Size:        item.Size,
+		HasPassword: share.HasPassword,
+		UpdatedAt:   item.UpdatedAt,
+		ExpiresAt:   share.ExpiresAt,
 	}, nil
 }
 
-func (s *Service) GetPublicShareDownloadURL(ctx context.Context, token, disposition string) (PublicDownloadResult, error) {
+func (s *Service) GetPublicShareDownloadURL(ctx context.Context, token, disposition, password string) (PublicDownloadResult, error) {
 	share, item, err := s.resolveActiveShare(ctx, token)
 	if err != nil {
 		return PublicDownloadResult{}, err
+	}
+	if share.PasswordHash != "" {
+		if password == "" {
+			return PublicDownloadResult{}, ErrSharePasswordRequired
+		}
+		if !verifySharePassword(password, share.PasswordHash) {
+			return PublicDownloadResult{}, ErrInvalidSharePassword
+		}
 	}
 
 	mode := "attachment"
@@ -928,12 +952,13 @@ func (s *Service) GetPublicShareDownloadURL(ctx context.Context, token, disposit
 		URL:       presigned,
 		ExpiresIn: int(presignTTL.Seconds()),
 		File: PublicShareFile{
-			Token:     share.Token,
-			Name:      item.Name,
-			MimeType:  item.MimeType,
-			Size:      item.Size,
-			UpdatedAt: item.UpdatedAt,
-			ExpiresAt: share.ExpiresAt,
+			Token:       share.Token,
+			Name:        item.Name,
+			MimeType:    item.MimeType,
+			Size:        item.Size,
+			HasPassword: share.HasPassword,
+			UpdatedAt:   item.UpdatedAt,
+			ExpiresAt:   share.ExpiresAt,
 		},
 	}, nil
 }

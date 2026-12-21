@@ -21,21 +21,27 @@ const (
 	ThumbnailStatusPending = "PENDING"
 	ThumbnailStatusReady   = "READY"
 	ThumbnailStatusFailed  = "FAILED"
+
+	RoleViewer = "viewer"
+	RoleEditor = "editor"
 )
 
 var (
-	ErrNotFound        = errors.New("item not found")
-	ErrConflict        = errors.New("an item with this name already exists")
-	ErrInvalidInput    = errors.New("invalid input")
-	ErrInvalidParent   = errors.New("destination folder not found")
-	ErrCircularMove    = errors.New("cannot move a folder into itself or one of its subfolders")
-	ErrFileTooLarge    = errors.New("file exceeds maximum allowed upload size")
-	ErrQuotaExceeded   = errors.New("storage quota exceeded")
-	ErrUploadNotFound  = errors.New("uploaded file was not found in storage")
-	ErrNotAFile        = errors.New("item is not a file")
-	ErrNotInTrash      = errors.New("item is not in trash")
-	ErrStorageNotReady = errors.New("drive storage is not configured")
-	ErrShareNotFound   = errors.New("share link not found or expired")
+	ErrNotFound              = errors.New("item not found")
+	ErrConflict              = errors.New("an item with this name already exists")
+	ErrInvalidInput          = errors.New("invalid input")
+	ErrInvalidParent         = errors.New("destination folder not found")
+	ErrCircularMove          = errors.New("cannot move a folder into itself or one of its subfolders")
+	ErrFileTooLarge          = errors.New("file exceeds maximum allowed upload size")
+	ErrQuotaExceeded         = errors.New("storage quota exceeded")
+	ErrUploadNotFound        = errors.New("uploaded file was not found in storage")
+	ErrNotAFile              = errors.New("item is not a file")
+	ErrNotInTrash            = errors.New("item is not in trash")
+	ErrStorageNotReady       = errors.New("drive storage is not configured")
+	ErrShareNotFound         = errors.New("share link not found or expired")
+	ErrSharePasswordRequired = errors.New("this shared link requires a password")
+	ErrInvalidSharePassword  = errors.New("incorrect share password")
+	ErrForbidden             = errors.New("you do not have permission to perform this action")
 )
 
 type Item struct {
@@ -113,28 +119,49 @@ type DownloadURLResult struct {
 }
 
 type ShareLink struct {
-	Token     string `json:"token"`
-	ItemID    string `json:"itemId"`
-	URL       string `json:"url"`
-	CreatedAt string `json:"createdAt"`
-	ExpiresAt string `json:"expiresAt,omitempty"`
+	Token       string `json:"token"`
+	ItemID      string `json:"itemId"`
+	URL         string `json:"url"`
+	HasPassword bool   `json:"hasPassword"`
+	CreatedAt   string `json:"createdAt"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
 
-	OwnerSub string `json:"-"`
+	OwnerSub     string `json:"-"`
+	PasswordHash string `json:"-"`
 }
 
 type PublicShareFile struct {
-	Token     string `json:"token"`
-	Name      string `json:"name"`
-	MimeType  string `json:"mimeType,omitempty"`
-	Size      int64  `json:"size"`
-	UpdatedAt string `json:"updatedAt"`
-	ExpiresAt string `json:"expiresAt,omitempty"`
+	Token       string `json:"token"`
+	Name        string `json:"name"`
+	MimeType    string `json:"mimeType,omitempty"`
+	Size        int64  `json:"size"`
+	HasPassword bool   `json:"hasPassword"`
+	UpdatedAt   string `json:"updatedAt"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
 }
 
 type PublicDownloadResult struct {
 	URL       string          `json:"url"`
 	ExpiresIn int             `json:"expiresIn"`
 	File      PublicShareFile `json:"file"`
+}
+
+type CollaboratorGrant struct {
+	OwnerSub       string `json:"ownerSub"`
+	OwnerEmail     string `json:"ownerEmail"`
+	ItemID         string `json:"itemId"`
+	RecipientEmail string `json:"email"`
+	Role           string `json:"role"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+type SharedWithMeItem struct {
+	OwnerSub   string `json:"ownerSub"`
+	OwnerEmail string `json:"ownerEmail"`
+	Role       string `json:"role"`
+	SharedAt   string `json:"sharedAt"`
+	Item       Item   `json:"item"`
 }
 
 func validateItemName(raw string) (string, error) {
