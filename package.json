@@ -7,6 +7,7 @@
     "setup": "node scripts/setup-local.mjs",
     "env:init": "node scripts/init-env.mjs",
     "dev": "node scripts/dev.mjs",
+    "dev:local": "node scripts/dev-local.mjs",
     "dev:api": "go -C backend run ./cmd/server",
     "dev:web": "turbo run dev",
     "build": "turbo run build && go -C backend build ./...",
