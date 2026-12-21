@@ -190,5 +190,59 @@ describe('CloudDriveStack Cognito Auth', () => {
         ]),
       },
     });
+
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 3);
+  });
+
+  test('deploys ECS Fargate backend and frontend with HTTPS, native IAM Task Role, and ALB alarm', () => {
+    const app = new cdk.App();
+    const stack = new CloudDriveStack(app, 'TestProdDeployStack', {
+      cognitoDomainPrefix: 'prod-cloud-drive',
+      deployBackend: true,
+      deployFrontend: true,
+      backendImageUri: 'public.ecr.aws/example/clouddrive-api:latest',
+      frontendImageUri: 'public.ecr.aws/example/clouddrive-web:latest',
+      certificateArn:
+        'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012',
+      apiDomainName: 'api.clouddrive.example.com',
+      frontendDomainName: 'drive.clouddrive.example.com',
+      hostedZoneId: 'Z1234567890ABC',
+      hostedZoneName: 'clouddrive.example.com',
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.resourceCountIs('AWS::ECS::Service', 2);
+    template.hasResourceProperties('AWS::ECS::TaskDefinition', {
+      ContainerDefinitions: Match.arrayWith([
+        Match.objectLike({
+          Environment: Match.arrayWith([
+            {
+              Name: 'FRONTEND_URL',
+              Value: 'https://drive.clouddrive.example.com',
+            },
+            { Name: 'COOKIE_SECURE', Value: 'true' },
+          ]),
+        }),
+      ]),
+    });
+
+    // Verify native IAM Task Role receives Cognito, S3, DynamoDB, and SQS grants
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: Match.arrayWith([
+              'cognito-idp:ListUsers',
+              'cognito-idp:AdminLinkProviderForUser',
+            ]),
+            Effect: 'Allow',
+          }),
+        ]),
+      },
+    });
+
+    // 3 core alarms + 1 ALB 5xx alarm
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 4);
   });
 });

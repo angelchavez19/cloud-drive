@@ -1,9 +1,16 @@
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib/core';
+import * as acm from 'aws-cdk-lib/aws-certificatemanager';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
+import * as ecsPatterns from 'aws-cdk-lib/aws-ecs-patterns';
+import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3n from 'aws-cdk-lib/aws-s3-notifications';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
@@ -44,6 +51,39 @@ export interface CloudDriveStackProps extends cdk.StackProps {
    * Optional DynamoDB table name for file/folder metadata and user quotas.
    */
   readonly itemsTableName?: string;
+  /**
+   * When true, deploys the Go backend on ECS Fargate + ALB with a native IAM Task Role.
+   */
+  readonly deployBackend?: boolean;
+  /**
+   * When true (requires deployBackend), deploys the Next.js frontend on ECS Fargate + ALB.
+   */
+  readonly deployFrontend?: boolean;
+  /**
+   * Optional pre-built backend container image URI (defaults to building backend/Dockerfile).
+   */
+  readonly backendImageUri?: string;
+  /**
+   * Optional pre-built frontend container image URI (defaults to building frontend/web/Dockerfile).
+   */
+  readonly frontendImageUri?: string;
+  /**
+   * Optional ACM certificate ARN to enable HTTPS (with HTTP->HTTPS redirect and COOKIE_SECURE=true).
+   */
+  readonly certificateArn?: string;
+  /**
+   * Optional custom domain for the backend API (e.g. api.example.com).
+   */
+  readonly apiDomainName?: string;
+  /**
+   * Optional custom domain for the frontend web app (e.g. drive.example.com).
+   */
+  readonly frontendDomainName?: string;
+  /**
+   * Optional Route53 Hosted Zone ID & Name when wiring custom domains.
+   */
+  readonly hostedZoneId?: string;
+  readonly hostedZoneName?: string;
 }
 
 export class CloudDriveStack extends cdk.Stack {
@@ -55,6 +95,8 @@ export class CloudDriveStack extends cdk.Stack {
   public readonly itemsTable: dynamodb.TableV2;
   public readonly thumbnailDeadLetterQueue: sqs.Queue;
   public readonly thumbnailQueue: sqs.Queue;
+  public readonly backendService?: ecsPatterns.ApplicationLoadBalancedFargateService;
+  public readonly frontendService?: ecsPatterns.ApplicationLoadBalancedFargateService;
 
   constructor(scope: Construct, id: string, props: CloudDriveStackProps = {}) {
     super(scope, id, props);
@@ -372,6 +414,243 @@ export class CloudDriveStack extends cdk.Stack {
       value: this.thumbnailQueue.queueArn,
       description: 'SQS queue ARN for asynchronous thumbnail generation',
     });
+
+    // Core CloudWatch observability alarms
+    new cloudwatch.Alarm(this, 'ThumbnailDLQDepthAlarm', {
+      alarmDescription:
+        'Triggers when one or more failed thumbnail jobs land in the SQS Dead-Letter Queue.',
+      metric:
+        this.thumbnailDeadLetterQueue.metricApproximateNumberOfMessagesVisible({
+          period: cdk.Duration.minutes(5),
+          statistic: 'Maximum',
+        }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    new cloudwatch.Alarm(this, 'PreSignUpLambdaErrorsAlarm', {
+      alarmDescription:
+        'Triggers when the Cognito PreSignUp account-linking Lambda encounters execution errors.',
+      metric: this.preSignUpLambda.metricErrors({
+        period: cdk.Duration.minutes(5),
+        statistic: 'Sum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    new cloudwatch.Alarm(this, 'DynamoDBThrottleAlarm', {
+      alarmDescription:
+        'Triggers when DynamoDB throttles read or write requests on cloud-drive-items.',
+      metric: new cloudwatch.Metric({
+        namespace: 'AWS/DynamoDB',
+        metricName: 'ThrottledRequests',
+        dimensionsMap: { TableName: this.itemsTable.tableName },
+        period: cdk.Duration.minutes(5),
+        statistic: 'Sum',
+      }),
+      threshold: 5,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    const deployBackend =
+      props.deployBackend ?? process.env.DEPLOY_BACKEND === 'true';
+    const deployFrontend =
+      props.deployFrontend ?? process.env.DEPLOY_FRONTEND === 'true';
+
+    if (deployBackend) {
+      const vpc = new ec2.Vpc(this, 'CloudDriveVpc', {
+        maxAzs: 2,
+        natGateways: 1,
+      });
+
+      const cluster = new ecs.Cluster(this, 'CloudDriveCluster', {
+        vpc,
+        containerInsightsV2: ecs.ContainerInsights.ENABLED,
+      });
+
+      const certArn = props.certificateArn ?? process.env.ACM_CERTIFICATE_ARN;
+      const certificate = certArn
+        ? acm.Certificate.fromCertificateArn(
+            this,
+            'CloudDriveCertificate',
+            certArn,
+          )
+        : undefined;
+
+      const zoneId = props.hostedZoneId ?? process.env.HOSTED_ZONE_ID;
+      const zoneName = props.hostedZoneName ?? process.env.HOSTED_ZONE_NAME;
+      const domainZone =
+        zoneId && zoneName
+          ? route53.HostedZone.fromHostedZoneAttributes(
+              this,
+              'CloudDriveHostedZone',
+              { hostedZoneId: zoneId, zoneName },
+            )
+          : undefined;
+
+      const apiDomain = props.apiDomainName ?? process.env.API_DOMAIN_NAME;
+      const frontendDomain =
+        props.frontendDomainName ?? process.env.FRONTEND_DOMAIN_NAME;
+      const isHttps = Boolean(certificate);
+      const frontendPublicUrl = frontendDomain
+        ? `${isHttps ? 'https' : 'http'}://${frontendDomain}`
+        : frontendOrigins[0];
+      const backendPublicUrl = apiDomain
+        ? `${isHttps ? 'https' : 'http'}://${apiDomain}`
+        : undefined;
+
+      const backendImage = props.backendImageUri
+        ? ecs.ContainerImage.fromRegistry(props.backendImageUri)
+        : ecs.ContainerImage.fromAsset(
+            path.join(__dirname, '..', '..', '..', 'backend'),
+          );
+
+      this.backendService =
+        new ecsPatterns.ApplicationLoadBalancedFargateService(
+          this,
+          'CloudDriveBackendService',
+          {
+            cluster,
+            cpu: 256,
+            memoryLimitMiB: 512,
+            desiredCount: 2,
+            publicLoadBalancer: true,
+            protocol: certificate
+              ? elbv2.ApplicationProtocol.HTTPS
+              : elbv2.ApplicationProtocol.HTTP,
+            certificate,
+            sslPolicy: certificate ? elbv2.SslPolicy.RECOMMENDED : undefined,
+            redirectHTTP: Boolean(certificate),
+            domainName: domainZone && apiDomain ? apiDomain : undefined,
+            domainZone: domainZone && apiDomain ? domainZone : undefined,
+            circuitBreaker: { rollback: true },
+            taskImageOptions: {
+              image: backendImage,
+              containerPort: 8080,
+              environment: {
+                PORT: '8080',
+                AWS_REGION: this.region,
+                COGNITO_REGION: this.region,
+                COGNITO_USER_POOL_ID: this.userPool.userPoolId,
+                COGNITO_CLIENT_ID: this.userPoolClient.userPoolClientId,
+                COGNITO_DOMAIN: this.userPoolDomain.baseUrl(),
+                COGNITO_IDENTITY_PROVIDER: googleProvider ? 'Google' : '',
+                FRONTEND_URL: frontendPublicUrl,
+                ...(backendPublicUrl ? { BACKEND_URL: backendPublicUrl } : {}),
+                COOKIE_SECURE: isHttps ? 'true' : 'false',
+                S3_BUCKET_NAME: this.filesBucket.bucketName,
+                DYNAMODB_TABLE_NAME: this.itemsTable.tableName,
+                SQS_THUMBNAIL_QUEUE_URL: this.thumbnailQueue.queueUrl,
+              },
+            },
+          },
+        );
+
+      this.backendService.targetGroup.configureHealthCheck({
+        path: '/health',
+        interval: cdk.Duration.seconds(30),
+        healthyHttpCodes: '200',
+      });
+
+      // Native IAM Task Role grants — zero static AWS credentials required in production.
+      const taskRole = this.backendService.taskDefinition.taskRole;
+      this.filesBucket.grantReadWrite(taskRole);
+      this.itemsTable.grantReadWriteData(taskRole);
+      this.thumbnailQueue.grantConsumeMessages(taskRole);
+      taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: [
+            'cognito-idp:ListUsers',
+            'cognito-idp:AdminCreateUser',
+            'cognito-idp:AdminSetUserPassword',
+            'cognito-idp:AdminDeleteUser',
+            'cognito-idp:AdminDisableProviderForUser',
+            'cognito-idp:AdminLinkProviderForUser',
+            'cognito-idp:AdminUpdateUserAttributes',
+          ],
+          resources: [this.userPool.userPoolArn],
+        }),
+      );
+
+      new cloudwatch.Alarm(this, 'BackendAlb5xxAlarm', {
+        alarmDescription:
+          'Triggers when the CloudDrive Go backend returns 5+ HTTP 5xx responses within 5 minutes.',
+        metric: this.backendService.loadBalancer.metrics.httpCodeTarget(
+          elbv2.HttpCodeTarget.TARGET_5XX_COUNT,
+          { period: cdk.Duration.minutes(5), statistic: 'Sum' },
+        ),
+        threshold: 5,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+
+      const resolvedBackendUrl =
+        backendPublicUrl ??
+        `${isHttps ? 'https' : 'http'}://${this.backendService.loadBalancer.loadBalancerDnsName}`;
+
+      new cdk.CfnOutput(this, 'BackendServiceUrl', {
+        value: resolvedBackendUrl,
+        description: 'CloudDrive Go backend ALB / custom domain URL',
+      });
+
+      if (deployFrontend) {
+        const frontendImage = props.frontendImageUri
+          ? ecs.ContainerImage.fromRegistry(props.frontendImageUri)
+          : ecs.ContainerImage.fromAsset(
+              path.join(__dirname, '..', '..', '..', 'frontend', 'web'),
+            );
+
+        this.frontendService =
+          new ecsPatterns.ApplicationLoadBalancedFargateService(
+            this,
+            'CloudDriveFrontendService',
+            {
+              cluster,
+              cpu: 256,
+              memoryLimitMiB: 512,
+              desiredCount: 2,
+              publicLoadBalancer: true,
+              protocol: certificate
+                ? elbv2.ApplicationProtocol.HTTPS
+                : elbv2.ApplicationProtocol.HTTP,
+              certificate,
+              sslPolicy: certificate ? elbv2.SslPolicy.RECOMMENDED : undefined,
+              redirectHTTP: Boolean(certificate),
+              domainName:
+                domainZone && frontendDomain ? frontendDomain : undefined,
+              domainZone:
+                domainZone && frontendDomain ? domainZone : undefined,
+              circuitBreaker: { rollback: true },
+              taskImageOptions: {
+                image: frontendImage,
+                containerPort: 3000,
+                environment: {
+                  NODE_ENV: 'production',
+                  NEXT_PUBLIC_API_URL: resolvedBackendUrl,
+                  API_INTERNAL_URL: resolvedBackendUrl,
+                },
+              },
+            },
+          );
+
+        this.frontendService.targetGroup.configureHealthCheck({
+          path: '/',
+          interval: cdk.Duration.seconds(30),
+          healthyHttpCodes: '200-399',
+        });
+
+        new cdk.CfnOutput(this, 'FrontendServiceUrl', {
+          value: frontendDomain
+            ? `${isHttps ? 'https' : 'http'}://${frontendDomain}`
+            : `${isHttps ? 'https' : 'http'}://${this.frontendService.loadBalancer.loadBalancerDnsName}`,
+          description: 'CloudDrive Next.js frontend ALB / custom domain URL',
+        });
+      }
+    }
   }
 }
 
