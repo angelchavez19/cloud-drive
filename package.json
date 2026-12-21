@@ -19,6 +19,7 @@
     "infra:reset": "docker compose down -v && node scripts/setup-local.mjs",
     "cognito:local": "node scripts/setup-cognito-local.mjs",
     "cognito:user": "node scripts/create-local-user.mjs",
+    "storage:local": "node scripts/setup-storage-local.mjs",
     "cdk:synth": "node scripts/cdk.mjs synth",
     "cdk:diff": "node scripts/cdk.mjs diff",
     "cdk:deploy": "node scripts/cdk.mjs deploy"
