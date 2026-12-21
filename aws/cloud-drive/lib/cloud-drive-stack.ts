@@ -5,6 +5,8 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as s3n from 'aws-cdk-lib/aws-s3-notifications';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
 
 export interface CloudDriveStackProps extends cdk.StackProps {
@@ -51,6 +53,8 @@ export class CloudDriveStack extends cdk.Stack {
   public readonly preSignUpLambda: lambda.Function;
   public readonly filesBucket: s3.Bucket;
   public readonly itemsTable: dynamodb.TableV2;
+  public readonly thumbnailDeadLetterQueue: sqs.Queue;
+  public readonly thumbnailQueue: sqs.Queue;
 
   constructor(scope: Construct, id: string, props: CloudDriveStackProps = {}) {
     super(scope, id, props);
@@ -322,6 +326,50 @@ export class CloudDriveStack extends cdk.Stack {
       value: this.itemsTable.tableName,
       description:
         'DynamoDB single-table for CloudDrive metadata and quotas (DYNAMODB_TABLE_NAME)',
+    });
+
+    this.thumbnailDeadLetterQueue = new sqs.Queue(
+      this,
+      'CloudDriveThumbnailDLQ',
+      {
+        queueName: 'cloud-drive-thumbnails-dlq',
+        retentionPeriod: cdk.Duration.days(14),
+        encryption: sqs.QueueEncryption.SQS_MANAGED,
+        enforceSSL: true,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      },
+    );
+
+    this.thumbnailQueue = new sqs.Queue(this, 'CloudDriveThumbnailQueue', {
+      queueName: 'cloud-drive-thumbnails',
+      visibilityTimeout: cdk.Duration.seconds(90),
+      retentionPeriod: cdk.Duration.days(4),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      deadLetterQueue: {
+        queue: this.thumbnailDeadLetterQueue,
+        maxReceiveCount: 3,
+      },
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    // Strict "users/" prefix filter guarantees generated thumbnails under "thumbnails/"
+    // never trigger recursive S3 ObjectCreated notifications.
+    this.filesBucket.addEventNotification(
+      s3.EventType.OBJECT_CREATED,
+      new s3n.SqsDestination(this.thumbnailQueue),
+      { prefix: 'users/' },
+    );
+
+    new cdk.CfnOutput(this, 'ThumbnailQueueUrl', {
+      value: this.thumbnailQueue.queueUrl,
+      description:
+        'SQS queue URL receiving S3 ObjectCreated events for thumbnails (SQS_THUMBNAIL_QUEUE_URL)',
+    });
+
+    new cdk.CfnOutput(this, 'ThumbnailQueueArn', {
+      value: this.thumbnailQueue.queueArn,
+      description: 'SQS queue ARN for asynchronous thumbnail generation',
     });
   }
 }

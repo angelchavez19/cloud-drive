@@ -159,5 +159,32 @@ describe('CloudDriveStack Cognito Auth', () => {
         }),
       ]),
     });
+
+    template.hasResourceProperties('AWS::SQS::Queue', {
+      QueueName: 'cloud-drive-thumbnails-dlq',
+    });
+
+    template.hasResourceProperties('AWS::SQS::Queue', {
+      QueueName: 'cloud-drive-thumbnails',
+      VisibilityTimeout: 90,
+      RedrivePolicy: Match.objectLike({
+        maxReceiveCount: 3,
+      }),
+    });
+
+    template.hasResourceProperties('Custom::S3BucketNotifications', {
+      NotificationConfiguration: {
+        QueueConfigurations: Match.arrayWith([
+          Match.objectLike({
+            Events: ['s3:ObjectCreated:*'],
+            Filter: {
+              Key: {
+                FilterRules: [{ Name: 'prefix', Value: 'users/' }],
+              },
+            },
+          }),
+        ]),
+      },
+    });
   });
 });

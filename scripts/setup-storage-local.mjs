@@ -7,6 +7,8 @@ const LOCALSTACK_ENDPOINT =
   process.env.LOCALSTACK_ENDPOINT || "http://localhost:4566";
 const DEFAULT_BUCKET = "cloud-drive-files-local";
 const DEFAULT_TABLE = "cloud-drive-items";
+const DEFAULT_THUMBNAIL_QUEUE = "cloud-drive-thumbnails";
+const DEFAULT_THUMBNAIL_DLQ = "cloud-drive-thumbnails-dlq";
 
 function awsCli(service, args, region) {
   const output = execFileSync(
@@ -142,6 +144,83 @@ export async function setupStorageLocal() {
     console.log(`[storage:local] Created DynamoDB table: ${tableName}`);
   }
 
+  // 4. Ensure SQS thumbnail queue + DLQ exist and subscribe to S3 ObjectCreated (prefix: users/)
+  const dlqResp = awsCli(
+    "sqs",
+    ["create-queue", "--queue-name", DEFAULT_THUMBNAIL_DLQ],
+    region,
+  );
+  const dlqAttrs = awsCli(
+    "sqs",
+    [
+      "get-queue-attributes",
+      "--queue-url",
+      dlqResp.QueueUrl,
+      "--attribute-names",
+      "QueueArn",
+    ],
+    region,
+  );
+  const dlqArn = dlqAttrs.Attributes.QueueArn;
+
+  const queueResp = awsCli(
+    "sqs",
+    [
+      "create-queue",
+      "--queue-name",
+      DEFAULT_THUMBNAIL_QUEUE,
+      "--attributes",
+      JSON.stringify({
+        VisibilityTimeout: "90",
+        RedrivePolicy: JSON.stringify({
+          deadLetterTargetArn: dlqArn,
+          maxReceiveCount: "3",
+        }),
+      }),
+    ],
+    region,
+  );
+  const queueUrl = queueResp.QueueUrl;
+  const queueAttrs = awsCli(
+    "sqs",
+    [
+      "get-queue-attributes",
+      "--queue-url",
+      queueUrl,
+      "--attribute-names",
+      "QueueArn",
+    ],
+    region,
+  );
+  const queueArn = queueAttrs.Attributes.QueueArn;
+
+  const notificationConfig = JSON.stringify({
+    QueueConfigurations: [
+      {
+        Id: "CloudDriveThumbnails",
+        QueueArn: queueArn,
+        Events: ["s3:ObjectCreated:*"],
+        Filter: {
+          Key: {
+            FilterRules: [{ Name: "prefix", Value: "users/" }],
+          },
+        },
+      },
+    ],
+  });
+  awsCli(
+    "s3api",
+    [
+      "put-bucket-notification-configuration",
+      "--bucket",
+      bucketName,
+      "--notification-configuration",
+      notificationConfig,
+    ],
+    region,
+  );
+  console.log(`[storage:local] Wired S3 (users/) -> SQS queue: ${queueUrl}`);
+
   const backendEnvPath = resolve(ROOT_DIR, "backend/.env");
   upsertEnvFile(backendEnvPath, {
     S3_BUCKET_NAME: bucketName,
@@ -150,9 +229,12 @@ export async function setupStorageLocal() {
     S3_FORCE_PATH_STYLE: "true",
     DYNAMODB_TABLE_NAME: tableName,
     DYNAMODB_ENDPOINT: LOCALSTACK_ENDPOINT,
+    SQS_THUMBNAIL_QUEUE_URL: queueUrl,
   });
 
-  console.log("[storage:local] Done! Updated backend/.env with S3 and DynamoDB settings.");
+  console.log(
+    "[storage:local] Done! Updated backend/.env with S3, DynamoDB, and SQS settings.",
+  );
 }
 
 if (import.meta.main) {
