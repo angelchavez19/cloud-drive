@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -11,6 +12,7 @@ type Config struct {
 	FrontendURL           string
 	BackendURL            string
 	CookieSecure          bool
+	AWSRegion             string
 	CognitoRegion         string
 	CognitoUserPoolID     string
 	CognitoClientID       string
@@ -27,6 +29,16 @@ type Config struct {
 	AWSSecretAccessKey    string
 	AWSSessionToken       string
 	AutoConfirmLocal      bool
+
+	// CloudDrive storage (S3 + DynamoDB)
+	S3BucketName      string
+	S3Endpoint        string
+	S3PublicEndpoint  string
+	S3ForcePathStyle  bool
+	DynamoDBTableName string
+	DynamoDBEndpoint  string
+	MaxUploadBytes    int64
+	DefaultQuotaBytes int64
 }
 
 // LoadDotEnv loads KEY=VALUE pairs from a .env file if it exists without
@@ -94,13 +106,19 @@ func Load() Config {
 		strings.HasPrefix(frontendURL, "https://")
 
 	cognitoEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("COGNITO_ENDPOINT")))
+	s3Endpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("S3_ENDPOINT")))
+	s3PublicEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("S3_PUBLIC_ENDPOINT")))
+	if s3PublicEndpoint == "" {
+		s3PublicEndpoint = s3Endpoint
+	}
+	dynamoEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("DYNAMODB_ENDPOINT")))
 
 	awsAccessKey := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
 	awsSecretKey := strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
 	awsSessionToken := strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
 
 	// LocalStack accepts dummy credentials when none are explicitly configured.
-	if cognitoEndpoint != "" && awsAccessKey == "" && awsSecretKey == "" {
+	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "") && awsAccessKey == "" && awsSecretKey == "" {
 		awsAccessKey = "test"
 		awsSecretKey = "test"
 	}
@@ -108,12 +126,24 @@ func Load() Config {
 	autoConfirmLocal := strings.EqualFold(strings.TrimSpace(os.Getenv("AUTO_CONFIRM_LOCAL")), "true") &&
 		isLocalEndpoint(cognitoEndpoint)
 
+	cognitoRegion := getEnvDefault("COGNITO_REGION", "us-east-1")
+	awsRegion := getEnvDefault("AWS_REGION", cognitoRegion)
+
+	s3ForcePathStyle := s3Endpoint != ""
+	if raw, ok := os.LookupEnv("S3_FORCE_PATH_STYLE"); ok && strings.TrimSpace(raw) != "" {
+		s3ForcePathStyle = strings.EqualFold(strings.TrimSpace(raw), "true")
+	}
+
+	maxUploadBytes := getEnvInt64("DRIVE_MAX_UPLOAD_BYTES", 100*1024*1024)          // 100 MB
+	defaultQuotaBytes := getEnvInt64("DRIVE_DEFAULT_QUOTA_BYTES", 5*1024*1024*1024) // 5 GB
+
 	return Config{
 		Port:                  port,
 		FrontendURL:           frontendURL,
 		BackendURL:            backendURL,
 		CookieSecure:          cookieSecure,
-		CognitoRegion:         getEnvDefault("COGNITO_REGION", "us-east-1"),
+		AWSRegion:             awsRegion,
+		CognitoRegion:         cognitoRegion,
 		CognitoUserPoolID:     strings.TrimSpace(os.Getenv("COGNITO_USER_POOL_ID")),
 		CognitoClientID:       strings.TrimSpace(os.Getenv("COGNITO_CLIENT_ID")),
 		CognitoClientSecret:   strings.TrimSpace(os.Getenv("COGNITO_CLIENT_SECRET")),
@@ -129,7 +159,26 @@ func Load() Config {
 		AWSSecretAccessKey:    awsSecretKey,
 		AWSSessionToken:       awsSessionToken,
 		AutoConfirmLocal:      autoConfirmLocal,
+		S3BucketName:          strings.TrimSpace(os.Getenv("S3_BUCKET_NAME")),
+		S3Endpoint:            s3Endpoint,
+		S3PublicEndpoint:      s3PublicEndpoint,
+		S3ForcePathStyle:      s3ForcePathStyle,
+		DynamoDBTableName:     getEnvDefault("DYNAMODB_TABLE_NAME", "cloud-drive-items"),
+		DynamoDBEndpoint:      dynamoEndpoint,
+		MaxUploadBytes:        maxUploadBytes,
+		DefaultQuotaBytes:     defaultQuotaBytes,
 	}
+}
+
+func (c Config) MissingStorageVars() []string {
+	var missing []string
+	if c.S3BucketName == "" {
+		missing = append(missing, "S3_BUCKET_NAME")
+	}
+	if c.DynamoDBTableName == "" {
+		missing = append(missing, "DYNAMODB_TABLE_NAME")
+	}
+	return missing
 }
 
 func (c Config) MissingCognitoVars() []string {
@@ -176,6 +225,18 @@ func getEnvDefault(key, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func getEnvInt64(key string, fallback int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val <= 0 {
+		return fallback
+	}
+	return val
 }
 
 func stripTrailingSlash(s string) string {
