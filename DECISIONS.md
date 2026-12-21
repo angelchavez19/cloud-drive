@@ -162,3 +162,24 @@ Reuse the existing `cloud-drive-items` DynamoDB table with **`timeToLiveAttribut
 3. **Password-Protected Public Shares & Email Collaborators**:
    - Public share links support optional password protection hashed with **PBKDF2-HMAC-SHA256** (120,000 iterations, random 16-byte salt, constant-time verification) and verified via `POST` JSON body so passwords never appear in URLs or access logs.
    - Collaborator grants (`PK = GRANT#<ownerSub>#<itemId>`, `SK = EMAIL#<recipient>`, `GSI1PK = SHARED_WITH#<recipient>`) enforce `viewer` (preview/download) vs `editor` (preview/download/rename) roles and require `email_verified=true` before exposing shared items.
+
+---
+
+## ADR-007: Production Alert Routing (CloudWatch -> SNS) and Automated HTTPS/Deployment Guardrails
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-20
+
+### Context
+CloudWatch Alarms alone do not notify operators unless attached to an action target. In addition, deploying to production AWS requires safe defaults for TLS/HTTPS, Cognito callback URLs, S3 CORS origins, and stateful data retention.
+
+### Decisions
+1. **TLS-Enforced SNS Alert Topic (`cloud-drive-alerts`)**:
+   - Every CloudWatch Alarm (`ThumbnailDLQDepthAlarm`, `PreSignUpLambdaErrorsAlarm`, `DynamoDBThrottleAlarm`, and `BackendAlb5xxAlarm`) publishes both `ALARM` and `OK` transitions to a dedicated `sns.Topic` with `enforceSSL: true`.
+   - Operators can subscribe email addresses (`ALARM_NOTIFICATION_EMAILS`, CSV) and/or an HTTPS webhook (`ALARM_WEBHOOK_URL`, e.g., Slack/PagerDuty/AWS Chatbot) directly via CDK, or bind AWS Chatbot to the exported `AlertsTopicArn` output.
+2. **Automated DNS-Validated ACM Certificates & HTTPS Origin Wiring**:
+   - When `HOSTED_ZONE_ID` + `HOSTED_ZONE_NAME` + (`API_DOMAIN_NAME` / `FRONTEND_DOMAIN_NAME`) are configured without an explicit `ACM_CERTIFICATE_ARN`, CDK automatically provisions a DNS-validated ACM certificate covering both domains.
+   - Cognito `CallbackURLs`/`LogoutURLs` and S3 CORS `AllowedOrigins` automatically include the derived `https://` custom domains so production deployments never fail due to stale `localhost` defaults.
+3. **Production Data Retention (`RETAIN_DATA=true`) & Preflight Script**:
+   - Setting `RETAIN_DATA=true` switches Cognito UserPool, S3 `filesBucket` (`autoDeleteObjects: false`), and DynamoDB `itemsTable` (plus DynamoDB Point-in-Time Recovery) from `DESTROY` to `RETAIN`.
+   - Added `pnpm cdk:preflight` (`scripts/cdk-preflight.mjs`) to verify AWS CLI credentials, `CDKToolkit` bootstrap status, domain/ACM consistency, Google OAuth settings, and SNS alert subscribers before running `pnpm cdk:deploy`.
