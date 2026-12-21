@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import zlib from "node:zlib";
 import { parseEnvFile, ROOT_DIR } from "./lib/env.mjs";
-import { startMockCognitoServer } from "./lib/mock-cognito.mjs";
+import { generateTotpCode, startMockCognitoServer } from "./lib/mock-cognito.mjs";
 import { setupStorageLocal } from "./setup-storage-local.mjs";
 
 const FRONTEND_ORIGIN = "http://localhost:3000";
@@ -451,6 +451,72 @@ async function main() {
     });
     assert.equal(reloginAlice.status, 200, `relogin after password change failed: ${reloginAlice.text}`);
     logPass("Changed password and re-authenticated with new password");
+
+    // --- Suite 1b: TOTP MFA Setup, Login Challenge & Disable ---
+    logStep("Suite 1b: TOTP MFA (Enroll, Login Challenge, Disable)");
+
+    const mfaSetupRes = await alice.request("/auth/mfa/setup", {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(mfaSetupRes.status, 200, `mfa setup failed: ${mfaSetupRes.text}`);
+    const totpSecret = mfaSetupRes.json.secretCode;
+    assert.ok(totpSecret && totpSecret.length >= 16, "expected base32 TOTP secret");
+    assert.ok(mfaSetupRes.json.otpauthUrl.startsWith("otpauth://totp/"));
+
+    const mfaBadVerify = await alice.request("/auth/mfa/verify", {
+      method: "POST",
+      body: { code: "000000" },
+    });
+    assert.equal(mfaBadVerify.status, 400, "wrong TOTP verify code should return 400");
+
+    const mfaOkVerify = await alice.request("/auth/mfa/verify", {
+      method: "POST",
+      body: { code: generateTotpCode(totpSecret) },
+    });
+    assert.equal(mfaOkVerify.status, 200, `mfa verify failed: ${mfaOkVerify.text}`);
+    assert.equal(mfaOkVerify.json.mfaEnabled, true);
+
+    const meWithMfa = await alice.request("/auth/me");
+    assert.equal(meWithMfa.status, 200);
+    assert.equal(meWithMfa.json.user.mfaEnabled, true);
+
+    // Fresh login jar must receive mfaRequired=true and HttpOnly cd_mfa_session
+    const mfaJar = new CookieJar();
+    const mfaLogin1 = await mfaJar.request("/auth/login/password", {
+      method: "POST",
+      body: { email: aliceEmail, password: updatedPassword },
+    });
+    assert.equal(mfaLogin1.status, 200);
+    assert.equal(mfaLogin1.json.authenticated, false);
+    assert.equal(mfaLogin1.json.mfaRequired, true);
+    assert.ok(mfaJar.cookies.has("cd_mfa_session"), "expected cd_mfa_session cookie");
+    assert.ok(!mfaJar.cookies.has("cd_id_token"), "must not set cd_id_token before MFA verification");
+
+    const mfaLoginWrong = await mfaJar.request("/auth/login/mfa", {
+      method: "POST",
+      body: { code: "999999" },
+    });
+    assert.equal(mfaLoginWrong.status, 401);
+
+    const mfaLoginOk = await mfaJar.request("/auth/login/mfa", {
+      method: "POST",
+      body: { code: generateTotpCode(totpSecret) },
+    });
+    assert.equal(mfaLoginOk.status, 200, `mfa login verify failed: ${mfaLoginOk.text}`);
+    assert.equal(mfaLoginOk.json.authenticated, true);
+    assert.equal(mfaLoginOk.json.user.mfaEnabled, true);
+
+    const mfaDisableOk = await mfaJar.request("/auth/mfa/disable", {
+      method: "POST",
+      body: {
+        currentPassword: updatedPassword,
+        code: generateTotpCode(totpSecret),
+      },
+    });
+    assert.equal(mfaDisableOk.status, 200, `mfa disable failed: ${mfaDisableOk.text}`);
+    assert.equal(mfaDisableOk.json.mfaEnabled, false);
+    logPass("Verified full TOTP MFA lifecycle: setup, invalid code guard, MFA login challenge, and disable");
 
     // --- Suite 2: Folder CRUD, Breadcrumbs, Rename, Move, Search ---
     logStep("Suite 2: Folders, Breadcrumbs, Circular-Move Guard, Rename & Search (Live DynamoDB)");
@@ -993,7 +1059,7 @@ async function main() {
     assert.equal(replayRefresh.status, 401, "expected revoked refresh token to be rejected after GlobalSignOut");
     logPass("Logged out cleanly (302), cleared session cookies, and verified GlobalSignOut revoked refresh token");
 
-    console.log("\n[e2e] ✅ ALL 11 LIVE LOCALSTACK E2E SUITES PASSED!");
+    console.log("\n[e2e] ✅ ALL 12 LIVE LOCALSTACK E2E SUITES PASSED!");
   } catch (err) {
     console.error("\n[e2e] ❌ E2E FAILED:", err);
     if (backendLogs.length > 0) {

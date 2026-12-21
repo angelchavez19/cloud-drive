@@ -1,9 +1,78 @@
 import crypto from "node:crypto";
 import http from "node:http";
 
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+export function encodeBase32(buf) {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+export function decodeBase32(str) {
+  const clean = str.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx < 0) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
 /**
- * Local Cognito-compatible IDP + OAuth2 + RS256 JWKS server used for live
- * LocalStack E2E tests when LocalStack Community does not include cognito-idp.
+ * Generates an RFC 6238 6-digit TOTP code (HMAC-SHA1, 30-second window)
+ * compatible with Google Authenticator, Authy, and 1Password.
+ */
+export function generateTotpCode(base32Secret, timeMs = Date.now(), stepOffset = 0) {
+  const key = decodeBase32(base32Secret);
+  const counter = Math.floor(timeMs / 1000 / 30) + stepOffset;
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter), 0);
+  const hmac = crypto.createHmac("sha1", key).update(msg).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
+}
+
+function verifyTotpCode(base32Secret, code) {
+  if (!base32Secret || !/^\d{6}$/.test(code)) return false;
+  const now = Date.now();
+  for (const skew of [-1, 0, 1]) {
+    if (generateTotpCode(base32Secret, now, skew) === code) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Local Cognito-compatible IDP + OAuth2 + RFC 6238 TOTP + RS256 JWKS server
+ * used for live LocalStack E2E tests and local development when LocalStack
+ * Community does not include cognito-idp.
  */
 export async function startMockCognitoServer() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
@@ -17,6 +86,7 @@ export async function startMockCognitoServer() {
   const usersByEmail = new Map();
   const refreshTokens = new Map();
   const accessTokens = new Map();
+  const mfaSessions = new Map();
 
   let baseUrl = "";
 
@@ -150,6 +220,9 @@ export async function startMockCognitoServer() {
             password: String(body.Password || ""),
             confirmed: false,
             emailVerified: false,
+            pendingTotpSecret: "",
+            totpSecret: "",
+            mfaEnabled: false,
           };
           usersByEmail.set(email, user);
           res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
@@ -222,9 +295,110 @@ export async function startMockCognitoServer() {
           if (!user.confirmed) {
             return cognitoErr(res, 400, "UserNotConfirmedException", "User is not confirmed.");
           }
+          if (user.mfaEnabled && user.totpSecret) {
+            const session = `mfa_${crypto.randomBytes(16).toString("hex")}`;
+            mfaSessions.set(session, user.email);
+            res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
+            res.end(
+              JSON.stringify({
+                ChallengeName: "SOFTWARE_TOKEN_MFA",
+                Session: session,
+              }),
+            );
+            return;
+          }
           const tokens = issueTokens(user);
           res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
           res.end(JSON.stringify({ AuthenticationResult: tokens }));
+          return;
+        }
+
+        case "RespondToAuthChallenge": {
+          const session = String(body.Session || "");
+          const email = mfaSessions.get(session);
+          const user = email ? usersByEmail.get(email) : null;
+          if (!user) {
+            return cognitoErr(res, 400, "NotAuthorizedException", "Invalid MFA session");
+          }
+          const code = String(body.ChallengeResponses?.SOFTWARE_TOKEN_MFA_CODE || "").trim();
+          if (!verifyTotpCode(user.totpSecret, code)) {
+            return cognitoErr(res, 400, "CodeMismatchException", "Invalid authenticator code");
+          }
+          mfaSessions.delete(session);
+          const tokens = issueTokens(user);
+          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
+          res.end(JSON.stringify({ AuthenticationResult: tokens }));
+          return;
+        }
+
+        case "AssociateSoftwareToken": {
+          const email = accessTokens.get(String(body.AccessToken || ""));
+          const user = email ? usersByEmail.get(email) : null;
+          if (!user) {
+            return cognitoErr(res, 400, "NotAuthorizedException", "Invalid access token");
+          }
+          user.pendingTotpSecret = encodeBase32(crypto.randomBytes(20));
+          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
+          res.end(JSON.stringify({ SecretCode: user.pendingTotpSecret }));
+          return;
+        }
+
+        case "VerifySoftwareToken": {
+          const email = accessTokens.get(String(body.AccessToken || ""));
+          const user = email ? usersByEmail.get(email) : null;
+          if (!user || !user.pendingTotpSecret) {
+            return cognitoErr(res, 400, "NotAuthorizedException", "No pending TOTP enrollment");
+          }
+          const code = String(body.UserCode || "").trim();
+          if (!verifyTotpCode(user.pendingTotpSecret, code)) {
+            return cognitoErr(
+              res,
+              400,
+              "EnableSoftwareTokenMFAException",
+              "Invalid authenticator code",
+            );
+          }
+          user.totpSecret = user.pendingTotpSecret;
+          user.pendingTotpSecret = "";
+          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
+          res.end(JSON.stringify({ Status: "SUCCESS" }));
+          return;
+        }
+
+        case "SetUserMFAPreference": {
+          const email = accessTokens.get(String(body.AccessToken || ""));
+          const user = email ? usersByEmail.get(email) : null;
+          if (!user) {
+            return cognitoErr(res, 400, "NotAuthorizedException", "Invalid access token");
+          }
+          const wantEnabled = Boolean(body.SoftwareTokenMfaSettings?.Enabled);
+          if (wantEnabled && !user.totpSecret) {
+            return cognitoErr(res, 400, "InvalidParameterException", "Software token not verified");
+          }
+          user.mfaEnabled = wantEnabled;
+          if (!wantEnabled) {
+            user.totpSecret = "";
+            user.pendingTotpSecret = "";
+          }
+          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
+          res.end("{}");
+          return;
+        }
+
+        case "GetUser": {
+          const email = accessTokens.get(String(body.AccessToken || ""));
+          const user = email ? usersByEmail.get(email) : null;
+          if (!user) {
+            return cognitoErr(res, 400, "NotAuthorizedException", "Invalid access token");
+          }
+          res.writeHead(200, { "Content-Type": "application/x-amz-json-1.1" });
+          res.end(
+            JSON.stringify({
+              Username: user.username,
+              PreferredMfaSetting: user.mfaEnabled ? "SOFTWARE_TOKEN_MFA" : "",
+              UserMFASettingList: user.mfaEnabled ? ["SOFTWARE_TOKEN_MFA"] : [],
+            }),
+          );
           return;
         }
 

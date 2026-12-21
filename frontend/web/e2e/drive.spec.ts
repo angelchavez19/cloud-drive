@@ -127,4 +127,191 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(page).toHaveURL(/\/$/);
   });
+
+  test("enroll TOTP MFA with QR code, sign in via 6-digit MFA challenge, and disable MFA", async ({
+    page,
+  }) => {
+    const runId = crypto.randomBytes(4).toString("hex");
+    const email = `mfa-e2e-${runId}@example.com`;
+    const password = "CloudDrive#2026!";
+
+    // Register & land on /drive
+    await page.goto("/");
+    await page.getByRole("tab", { name: "Create account" }).click();
+    await page.locator("#signup-email").fill(email);
+    await page.locator("#signup-password").fill(password);
+    await page.locator("#signup-confirm-password").fill(password);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page).toHaveURL(/\/drive/);
+
+    // Open Account security -> Enable authenticator app
+    await page.locator("header").getByRole("button").last().click();
+    await page.getByRole("menuitem", { name: "Account security" }).click();
+    const secDialog = page.getByRole("dialog");
+    await secDialog
+      .getByRole("button", { name: "Enable authenticator app" })
+      .click();
+
+    await expect(secDialog.getByAltText("Authenticator QR code")).toBeVisible();
+    const secret =
+      (await secDialog.getByTestId("mfa-secret-code").textContent())?.trim() ||
+      "";
+    expect(secret.length).toBeGreaterThanOrEqual(16);
+
+    // Compute live RFC 6238 6-digit TOTP code and activate MFA
+    await secDialog.locator("#mfa-setup-code").fill(generateTotp(secret));
+    await secDialog.getByRole("button", { name: "Verify & enable" }).click();
+    await expect(secDialog.getByText("MFA Enabled")).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    // Sign out
+    await page.locator("header").getByRole("button").last().click();
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    // Sign back in -> must show Two-factor verification screen
+    await page.waitForLoadState("networkidle");
+    await page.locator("#login-email:visible").fill(email);
+    await page.locator("#login-password:visible").fill(password);
+    await page.getByRole("button", { name: "Sign in" }).first().click();
+    await expect(page.getByText("Two-factor verification")).toBeVisible();
+
+    // Reject wrong 6-digit code
+    const validCode = generateTotp(secret);
+    const wrongCode = validCode === "000000" ? "111111" : "000000";
+    await page.locator("#login-mfa-code").fill(wrongCode);
+    await page.getByRole("button", { name: "Verify & sign in" }).click();
+    await expect(page.getByText(/invalid/i)).toBeVisible();
+
+    // Accept valid 6-digit code -> redirect to /drive
+    await page.locator("#login-mfa-code").fill(generateTotp(secret));
+    await page.getByRole("button", { name: "Verify & sign in" }).click();
+    await expect(page).toHaveURL(/\/drive/);
+
+    // Disable MFA from Account security
+    await page.locator("header").getByRole("button").last().click();
+    await page.getByRole("menuitem", { name: "Account security" }).click();
+    const disableDialog = page.getByRole("dialog");
+    await disableDialog
+      .getByRole("button", { name: "Disable two-factor authentication" })
+      .click();
+    await disableDialog.locator("#mfa-disable-password").fill(password);
+    await disableDialog.getByRole("button", { name: "Disable MFA" }).click();
+    await expect(
+      disableDialog.getByText(/two-factor authentication has been disabled/i),
+    ).toBeVisible();
+  });
+
+  test("collaborator browses shared folder with scoped breadcrumbs in Shared with me", async ({
+    browser,
+  }) => {
+    const runId = crypto.randomBytes(4).toString("hex");
+    const ownerEmail = `owner-${runId}@example.com`;
+    const collabEmail = `collab-${runId}@example.com`;
+    const password = "CloudDrive#2026!";
+
+    // Owner creates folder, uploads file inside it, and shares folder with collaborator
+    const ownerCtx = await browser.newContext();
+    const ownerPage = await ownerCtx.newPage();
+    await ownerPage.goto("/");
+    await ownerPage.getByRole("tab", { name: "Create account" }).click();
+    await ownerPage.locator("#signup-email").fill(ownerEmail);
+    await ownerPage.locator("#signup-password").fill(password);
+    await ownerPage.locator("#signup-confirm-password").fill(password);
+    await ownerPage.getByRole("button", { name: "Create account" }).click();
+    await expect(ownerPage).toHaveURL(/\/drive/);
+
+    await ownerPage.getByRole("button", { name: "New", exact: true }).click();
+    await ownerPage.getByRole("menuitem", { name: "New folder" }).click();
+    await ownerPage.locator("#new-folder-name").fill("Shared Project");
+    await ownerPage.getByRole("button", { name: "Create" }).click();
+    await expect(
+      ownerPage.getByRole("button", { name: "Shared Project", exact: true }),
+    ).toBeVisible();
+
+    // Navigate into Shared Project and upload a file
+    await ownerPage
+      .getByRole("button", { name: "Shared Project", exact: true })
+      .click();
+    await ownerPage
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "brief.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("Shared folder brief"),
+      });
+    await expect(
+      ownerPage.getByRole("button", { name: "brief.txt", exact: true }),
+    ).toBeVisible();
+
+    // Return to My Drive and share Shared Project with collabEmail as editor
+    await ownerPage.getByRole("button", { name: "My Drive" }).first().click();
+    await ownerPage
+      .getByRole("button", { name: "Actions for Shared Project" })
+      .click();
+    await ownerPage.getByRole("menuitem", { name: "Share" }).click();
+    const shareDialog = ownerPage.getByRole("dialog");
+    await shareDialog
+      .getByPlaceholder("colleague@example.com")
+      .fill(collabEmail);
+    await shareDialog.getByLabel("Collaborator role").selectOption("editor");
+    await shareDialog.getByRole("button", { name: "Share with user" }).click();
+    await expect(shareDialog.getByText(collabEmail)).toBeVisible();
+    await ownerCtx.close();
+
+    // Collaborator registers, opens Shared with me, opens Shared Project, and sees brief.txt
+    const collabCtx = await browser.newContext();
+    const collabPage = await collabCtx.newPage();
+    await collabPage.goto("/");
+    await collabPage.getByRole("tab", { name: "Create account" }).click();
+    await collabPage.locator("#signup-email").fill(collabEmail);
+    await collabPage.locator("#signup-password").fill(password);
+    await collabPage.locator("#signup-confirm-password").fill(password);
+    await collabPage.getByRole("button", { name: "Create account" }).click();
+    await expect(collabPage).toHaveURL(/\/drive/);
+
+    await collabPage.getByRole("button", { name: "Shared with me" }).click();
+    await expect(
+      collabPage.getByRole("button", { name: "Shared Project", exact: true }),
+    ).toBeVisible();
+
+    await collabPage
+      .getByRole("button", { name: "Shared Project", exact: true })
+      .click();
+    await expect(
+      collabPage.getByRole("button", { name: "brief.txt", exact: true }),
+    ).toBeVisible();
+    await collabCtx.close();
+  });
 });
+
+function generateTotp(base32Secret: string): string {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const clean = base32Secret.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx < 0) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  const key = Buffer.from(bytes);
+  const counter = Math.floor(Date.now() / 1000 / 30);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter), 0);
+  const hmac = crypto.createHmac("sha1", key).update(msg).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
+}
