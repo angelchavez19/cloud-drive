@@ -145,3 +145,20 @@ Reuse the existing `cloud-drive-items` DynamoDB table with **`timeToLiveAttribut
 
 ### Consequences
 - Backend replicas become completely stateless while preserving strict single-use step-up security and consistent rate limiting, with zero extra infrastructure or idle cost.
+
+---
+
+## ADR-006: Production ECS Fargate IAM Roles, SSR Proxy Refresh, and Role/Password Sharing
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-20
+
+### Decisions
+1. **Native AWS IAM Task Role Credentials (Zero Static Keys in Production)**:
+   - Added `awsclient.DefaultCredentialsProvider` supporting static credentials (LocalStack/dev), ECS Fargate / App Runner container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` / `FULL_URI`), and EC2 IMDSv2 with thread-safe caching and automatic refresh 5 minutes before expiration.
+   - Added optional `ApplicationLoadBalancedFargateService` deployments for both the Go backend and Next.js (`output: "standalone"`) frontend in CDK with ACM HTTPS (`redirectHTTP: true`, `COOKIE_SECURE=true`), Route53 domain wiring, least-privilege IAM Task Role grants (S3, DynamoDB, SQS, Cognito), and CloudWatch Alarms (Thumbnail DLQ depth, PreSignUp Lambda errors, DynamoDB throttles, ALB 5xx).
+2. **SSR Session Auto-Refresh (`frontend/web/proxy.ts`)**:
+   - Next.js 16 `proxy.ts` runs before protected routes (`/drive/*`, `/set-password/*`), checks `cd_id_token` expiry locally, calls `/auth/refresh` server-to-server when `cd_refresh_token` is present, and forwards rotated `HttpOnly` cookies both to Server Components (preventing 1-hour reload logouts) and back to the browser.
+3. **Password-Protected Public Shares & Email Collaborators**:
+   - Public share links support optional password protection hashed with **PBKDF2-HMAC-SHA256** (120,000 iterations, random 16-byte salt, constant-time verification) and verified via `POST` JSON body so passwords never appear in URLs or access logs.
+   - Collaborator grants (`PK = GRANT#<ownerSub>#<itemId>`, `SK = EMAIL#<recipient>`, `GSI1PK = SHARED_WITH#<recipient>`) enforce `viewer` (preview/download) vs `editor` (preview/download/rename) roles and require `email_verified=true` before exposing shared items.
