@@ -121,13 +121,14 @@ func (c *CognitoClient) callIDP(ctx context.Context, action string, reqBody any,
 	req.Header.Set("X-Amz-Target", "AWSCognitoIdentityProviderService."+action)
 
 	if signAdmin {
-		if !c.cfg.HasAWSAdminCredentials() {
-			return errors.New("AWS admin credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY) are required for Cognito admin operations")
+		creds, err := c.credProv.Resolve(ctx)
+		if err != nil {
+			return errors.New("AWS IAM role or credentials are required for Cognito admin operations")
 		}
 		signAWSRequest(req, payload, c.cfg.CognitoRegion, cognitoServiceName, awsCredentials{
-			AccessKeyID:     c.cfg.AWSAccessKeyID,
-			SecretAccessKey: c.cfg.AWSSecretAccessKey,
-			SessionToken:    c.cfg.AWSSessionToken,
+			AccessKeyID:     creds.AccessKeyID,
+			SecretAccessKey: creds.SecretAccessKey,
+			SessionToken:    creds.SessionToken,
 		}, time.Now())
 	}
 

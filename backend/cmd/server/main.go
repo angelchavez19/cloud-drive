@@ -27,30 +27,32 @@ func main() {
 	cfg := config.Load()
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
-	cognitoClient := auth.NewCognitoClient(cfg, httpClient)
-	jwksVerifier := auth.NewJWKSVerifier(cfg, httpClient)
-	authHandler := auth.NewHandler(cfg, cognitoClient, jwksVerifier)
-
-	awsCreds := awsclient.Credentials{
+	awsCredProvider := awsclient.NewDefaultCredentialsProvider(awsclient.Credentials{
 		AccessKeyID:     cfg.AWSAccessKeyID,
 		SecretAccessKey: cfg.AWSSecretAccessKey,
 		SessionToken:    cfg.AWSSessionToken,
-	}
+	}, nil)
+
+	cognitoClient := auth.NewCognitoClient(cfg, httpClient)
+	cognitoClient.SetCredentialProvider(awsCredProvider)
+	jwksVerifier := auth.NewJWKSVerifier(cfg, httpClient)
+	authHandler := auth.NewHandler(cfg, cognitoClient, jwksVerifier)
+
 	s3Client := awsclient.NewS3Client(awsclient.S3Config{
-		Region:         cfg.AWSRegion,
-		Bucket:         cfg.S3BucketName,
-		Endpoint:       cfg.S3Endpoint,
-		PublicEndpoint: cfg.S3PublicEndpoint,
-		ForcePathStyle: cfg.S3ForcePathStyle,
-		Credentials:    awsCreds,
+		Region:             cfg.AWSRegion,
+		Bucket:             cfg.S3BucketName,
+		Endpoint:           cfg.S3Endpoint,
+		PublicEndpoint:     cfg.S3PublicEndpoint,
+		ForcePathStyle:     cfg.S3ForcePathStyle,
+		CredentialProvider: awsCredProvider,
 	}, httpClient)
 	dynamoClient := awsclient.NewDynamoDBClient(awsclient.DynamoConfig{
-		Region:      cfg.AWSRegion,
-		TableName:   cfg.DynamoDBTableName,
-		Endpoint:    cfg.DynamoDBEndpoint,
-		Credentials: awsCreds,
+		Region:             cfg.AWSRegion,
+		TableName:          cfg.DynamoDBTableName,
+		Endpoint:           cfg.DynamoDBEndpoint,
+		CredentialProvider: awsCredProvider,
 	}, httpClient)
-	if cfg.DynamoDBTableName != "" && awsCreds.Valid() {
+	if cfg.DynamoDBTableName != "" && awsCredProvider.Available() {
 		authHandler.SetPasswordSetupStore(auth.NewDynamoPasswordSetupStore(dynamoClient, logger))
 		authHandler.SetRateLimiter(auth.NewDynamoRateLimiter(dynamoClient, 20, time.Minute, logger))
 		logger.Info("enabled DynamoDB multi-instance auth stores", "table", cfg.DynamoDBTableName)
@@ -63,9 +65,9 @@ func main() {
 	driveHandler := drive.NewHandler(cfg, driveService)
 
 	sqsClient := awsclient.NewSQSClient(awsclient.SQSConfig{
-		Region:      cfg.AWSRegion,
-		QueueURL:    cfg.SQSThumbnailQueueURL,
-		Credentials: awsCreds,
+		Region:             cfg.AWSRegion,
+		QueueURL:           cfg.SQSThumbnailQueueURL,
+		CredentialProvider: awsCredProvider,
 	}, &http.Client{Timeout: 30 * time.Second})
 	thumbProcessor := thumbnail.NewProcessor(s3Client, driveStore, cfg.ThumbnailMaxSourceBytes, logger)
 	thumbWorker := thumbnail.NewWorker(sqsClient, thumbProcessor, logger)

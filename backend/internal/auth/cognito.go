@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
 )
 
@@ -25,6 +26,7 @@ type TokenResponse struct {
 type CognitoClient struct {
 	cfg        config.Config
 	httpClient *http.Client
+	credProv   awsclient.CredentialProvider
 }
 
 func NewCognitoClient(cfg config.Config, httpClient *http.Client) *CognitoClient {
@@ -34,6 +36,17 @@ func NewCognitoClient(cfg config.Config, httpClient *http.Client) *CognitoClient
 	return &CognitoClient{
 		cfg:        cfg,
 		httpClient: httpClient,
+		credProv: awsclient.NewDefaultCredentialsProvider(awsclient.Credentials{
+			AccessKeyID:     cfg.AWSAccessKeyID,
+			SecretAccessKey: cfg.AWSSecretAccessKey,
+			SessionToken:    cfg.AWSSessionToken,
+		}, nil),
+	}
+}
+
+func (c *CognitoClient) SetCredentialProvider(provider awsclient.CredentialProvider) {
+	if provider != nil {
+		c.credProv = provider
 	}
 }
 

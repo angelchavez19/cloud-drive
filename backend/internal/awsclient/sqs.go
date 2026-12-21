@@ -17,9 +17,10 @@ import (
 const sqsServiceName = "sqs"
 
 type SQSConfig struct {
-	Region      string
-	QueueURL    string
-	Credentials Credentials
+	Region             string
+	QueueURL           string
+	Credentials        Credentials
+	CredentialProvider CredentialProvider
 }
 
 type SQSMessage struct {
@@ -39,6 +40,9 @@ func NewSQSClient(cfg SQSConfig, httpClient *http.Client) *SQSClient {
 		// Allow enough timeout for 20-second SQS long polling.
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	if cfg.CredentialProvider == nil {
+		cfg.CredentialProvider = NewStaticCredentialsProvider(cfg.Credentials)
+	}
 	return &SQSClient{
 		cfg:        cfg,
 		httpClient: httpClient,
@@ -47,12 +51,16 @@ func NewSQSClient(cfg SQSConfig, httpClient *http.Client) *SQSClient {
 }
 
 func (c *SQSClient) Enabled() bool {
-	return strings.TrimSpace(c.cfg.QueueURL) != "" && c.cfg.Credentials.Valid()
+	return strings.TrimSpace(c.cfg.QueueURL) != "" && c.cfg.CredentialProvider != nil && c.cfg.CredentialProvider.Available()
 }
 
 func (c *SQSClient) call(ctx context.Context, form url.Values, xmlResp any) error {
 	if !c.Enabled() {
 		return errors.New("SQS queue URL or AWS credentials are not configured")
+	}
+	creds, err := c.cfg.CredentialProvider.Resolve(ctx)
+	if err != nil {
+		return fmt.Errorf("resolving AWS credentials for SQS: %w", err)
 	}
 
 	form.Set("Version", "2012-11-05")
@@ -63,7 +71,7 @@ func (c *SQSClient) call(ctx context.Context, form url.Values, xmlResp any) erro
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-	SignRequest(req, payload, c.cfg.Region, sqsServiceName, c.cfg.Credentials, c.nowFunc(), false)
+	SignRequest(req, payload, c.cfg.Region, sqsServiceName, creds, c.nowFunc(), false)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

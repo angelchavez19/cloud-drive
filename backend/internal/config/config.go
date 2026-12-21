@@ -224,7 +224,11 @@ func (c Config) MissingCognitoIDPVars() []string {
 }
 
 func (c Config) HasAWSAdminCredentials() bool {
-	return c.AWSAccessKeyID != "" && c.AWSSecretAccessKey != ""
+	if c.AWSAccessKeyID != "" && c.AWSSecretAccessKey != "" {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")) != "" ||
+		strings.TrimSpace(os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI")) != ""
 }
 
 func isLocalEndpoint(endpoint string) bool {

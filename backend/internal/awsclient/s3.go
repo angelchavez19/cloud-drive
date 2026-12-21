@@ -23,12 +23,13 @@ var (
 )
 
 type S3Config struct {
-	Region         string
-	Bucket         string
-	Endpoint       string
-	PublicEndpoint string
-	ForcePathStyle bool
-	Credentials    Credentials
+	Region             string
+	Bucket             string
+	Endpoint           string
+	PublicEndpoint     string
+	ForcePathStyle     bool
+	Credentials        Credentials
+	CredentialProvider CredentialProvider
 }
 
 type S3ObjectMetadata struct {
@@ -50,11 +51,24 @@ func NewS3Client(cfg S3Config, httpClient *http.Client) *S3Client {
 	if cfg.PublicEndpoint == "" {
 		cfg.PublicEndpoint = cfg.Endpoint
 	}
+	if cfg.CredentialProvider == nil {
+		cfg.CredentialProvider = NewStaticCredentialsProvider(cfg.Credentials)
+	}
 	return &S3Client{
 		cfg:        cfg,
 		httpClient: httpClient,
 		nowFunc:    time.Now,
 	}
+}
+
+func (c *S3Client) resolveCreds(ctx context.Context) (Credentials, error) {
+	if c.cfg.CredentialProvider != nil {
+		return c.cfg.CredentialProvider.Resolve(ctx)
+	}
+	if c.cfg.Credentials.Valid() {
+		return c.cfg.Credentials, nil
+	}
+	return Credentials{}, errors.New("AWS credentials are not configured")
 }
 
 func (c *S3Client) objectURL(key string, public bool) string {
@@ -82,7 +96,8 @@ func (c *S3Client) objectURL(key string, public bool) string {
 }
 
 func (c *S3Client) PresignPutObject(key, contentType string, contentLength int64, expires time.Duration) (string, error) {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(context.Background())
+	if err != nil {
 		return "", errors.New("AWS credentials are required to sign S3 URLs")
 	}
 	if c.cfg.Bucket == "" {
@@ -104,14 +119,15 @@ func (c *S3Client) PresignPutObject(key, contentType string, contentLength int64
 		headers,
 		c.cfg.Region,
 		s3ServiceName,
-		c.cfg.Credentials,
+		creds,
 		c.nowFunc(),
 		expires,
 	)
 }
 
 func (c *S3Client) PresignGetObject(key, responseDisposition, responseContentType string, expires time.Duration) (string, error) {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(context.Background())
+	if err != nil {
 		return "", errors.New("AWS credentials are required to sign S3 URLs")
 	}
 	if c.cfg.Bucket == "" {
@@ -133,14 +149,15 @@ func (c *S3Client) PresignGetObject(key, responseDisposition, responseContentTyp
 		nil,
 		c.cfg.Region,
 		s3ServiceName,
-		c.cfg.Credentials,
+		creds,
 		c.nowFunc(),
 		expires,
 	)
 }
 
 func (c *S3Client) HeadObject(ctx context.Context, key string) (*S3ObjectMetadata, error) {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return nil, errors.New("AWS credentials are required for S3 HeadObject")
 	}
 
@@ -148,7 +165,7 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (*S3ObjectMetadat
 	if err != nil {
 		return nil, err
 	}
-	SignRequest(req, nil, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -180,7 +197,8 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (*S3ObjectMetadat
 }
 
 func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return errors.New("AWS credentials are required for S3 DeleteObject")
 	}
 
@@ -188,7 +206,7 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	SignRequest(req, nil, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -204,7 +222,8 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 }
 
 func (c *S3Client) GetObject(ctx context.Context, key string, maxBytes int64) ([]byte, string, error) {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return nil, "", errors.New("AWS credentials are required for S3 GetObject")
 	}
 
@@ -212,7 +231,7 @@ func (c *S3Client) GetObject(ctx context.Context, key string, maxBytes int64) ([
 	if err != nil {
 		return nil, "", err
 	}
-	SignRequest(req, nil, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -245,7 +264,8 @@ func (c *S3Client) GetObject(ctx context.Context, key string, maxBytes int64) ([
 }
 
 func (c *S3Client) PutObject(ctx context.Context, key, contentType, cacheControl string, body []byte) error {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return errors.New("AWS credentials are required for S3 PutObject")
 	}
 
@@ -259,7 +279,7 @@ func (c *S3Client) PutObject(ctx context.Context, key, contentType, cacheControl
 	if strings.TrimSpace(cacheControl) != "" {
 		req.Header.Set("Cache-Control", strings.TrimSpace(cacheControl))
 	}
-	SignRequest(req, body, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, body, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -280,7 +300,8 @@ type CompletedPart struct {
 }
 
 func (c *S3Client) CreateMultipartUpload(ctx context.Context, key, contentType string) (string, error) {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return "", errors.New("AWS credentials are required for S3 CreateMultipartUpload")
 	}
 	if c.cfg.Bucket == "" {
@@ -295,7 +316,7 @@ func (c *S3Client) CreateMultipartUpload(ctx context.Context, key, contentType s
 	if strings.TrimSpace(contentType) != "" {
 		req.Header.Set("Content-Type", strings.TrimSpace(contentType))
 	}
-	SignRequest(req, nil, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -324,7 +345,8 @@ func (c *S3Client) CreateMultipartUpload(ctx context.Context, key, contentType s
 }
 
 func (c *S3Client) PresignUploadPart(key, uploadID string, partNumber int, contentLength int64, expires time.Duration) (string, error) {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(context.Background())
+	if err != nil {
 		return "", errors.New("AWS credentials are required to sign S3 UploadPart URLs")
 	}
 	if c.cfg.Bucket == "" {
@@ -350,14 +372,15 @@ func (c *S3Client) PresignUploadPart(key, uploadID string, partNumber int, conte
 		headers,
 		c.cfg.Region,
 		s3ServiceName,
-		c.cfg.Credentials,
+		creds,
 		c.nowFunc(),
 		expires,
 	)
 }
 
 func (c *S3Client) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) error {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return errors.New("AWS credentials are required for S3 CompleteMultipartUpload")
 	}
 	if uploadID == "" || len(parts) == 0 {
@@ -399,7 +422,7 @@ func (c *S3Client) CompleteMultipartUpload(ctx context.Context, key, uploadID st
 		return err
 	}
 	req.Header.Set("Content-Type", "application/xml")
-	SignRequest(req, xmlBytes, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, xmlBytes, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -428,7 +451,8 @@ func (c *S3Client) CompleteMultipartUpload(ctx context.Context, key, uploadID st
 }
 
 func (c *S3Client) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
 		return errors.New("AWS credentials are required for S3 AbortMultipartUpload")
 	}
 	if uploadID == "" {
@@ -443,7 +467,7 @@ func (c *S3Client) AbortMultipartUpload(ctx context.Context, key, uploadID strin
 	if err != nil {
 		return err
 	}
-	SignRequest(req, nil, c.cfg.Region, s3ServiceName, c.cfg.Credentials, c.nowFunc(), true)
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

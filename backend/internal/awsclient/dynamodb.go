@@ -18,10 +18,11 @@ const dynamoServiceName = "dynamodb"
 var ErrConditionalCheckFailed = errors.New("dynamodb conditional check failed")
 
 type DynamoConfig struct {
-	Region      string
-	TableName   string
-	Endpoint    string
-	Credentials Credentials
+	Region             string
+	TableName          string
+	Endpoint           string
+	Credentials        Credentials
+	CredentialProvider CredentialProvider
 }
 
 type AttrValue struct {
@@ -68,6 +69,9 @@ func NewDynamoDBClient(cfg DynamoConfig, httpClient *http.Client) *DynamoDBClien
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	if cfg.CredentialProvider == nil {
+		cfg.CredentialProvider = NewStaticCredentialsProvider(cfg.Credentials)
+	}
 	return &DynamoDBClient{
 		cfg:        cfg,
 		httpClient: httpClient,
@@ -83,7 +87,8 @@ func (c *DynamoDBClient) endpointURL() string {
 }
 
 func (c *DynamoDBClient) call(ctx context.Context, action string, reqBody any, respBody any) error {
-	if !c.cfg.Credentials.Valid() {
+	creds, err := c.cfg.CredentialProvider.Resolve(ctx)
+	if err != nil {
 		return errors.New("AWS credentials are required for DynamoDB operations")
 	}
 	if c.cfg.TableName == "" {
@@ -102,7 +107,7 @@ func (c *DynamoDBClient) call(ctx context.Context, action string, reqBody any, r
 	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
 	req.Header.Set("X-Amz-Target", "DynamoDB_20120810."+action)
 
-	SignRequest(req, payload, c.cfg.Region, dynamoServiceName, c.cfg.Credentials, c.nowFunc(), false)
+	SignRequest(req, payload, c.cfg.Region, dynamoServiceName, creds, c.nowFunc(), false)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
