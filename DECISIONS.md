@@ -183,3 +183,22 @@ CloudWatch Alarms alone do not notify operators unless attached to an action tar
 3. **Production Data Retention (`RETAIN_DATA=true`) & Preflight Script**:
    - Setting `RETAIN_DATA=true` switches Cognito UserPool, S3 `filesBucket` (`autoDeleteObjects: false`), and DynamoDB `itemsTable` (plus DynamoDB Point-in-Time Recovery) from `DESTROY` to `RETAIN`.
    - Added `pnpm cdk:preflight` (`scripts/cdk-preflight.mjs`) to verify AWS CLI credentials, `CDKToolkit` bootstrap status, domain/ACM consistency, Google OAuth settings, and SNS alert subscribers before running `pnpm cdk:deploy`.
+
+---
+
+## ADR-008: Folder Sharing Inheritance, S3 File Versioning, and CI Playwright E2E
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-20
+
+### Decisions
+1. **Folder Collaborator Sharing with Inherited Subtree Access**:
+   - Collaborator grants (`viewer` / `editor`) now support both `FILE` and `FOLDER` items without duplicating grant rows per child object.
+   - `resolveSharedAccess` walks the active parent chain (up to 64 levels with cycle detection) from any target item to `root`, picking the highest granted role (`editor` > `viewer`) and immediately revoking subtree access if any ancestor folder is trashed.
+   - `GET /api/shared/{ownerSub}/{folderId}/items` returns children and **scoped breadcrumbs** rooted at the shared folder so ancestor folder names outside the shared subtree are never exposed.
+2. **Native S3 Versioning & Non-Destructive Restore**:
+   - Enabled `versioned: true` on `CloudDriveFilesBucket` (with a 90-day noncurrent version lifecycle rule retaining up to 10 revisions) and in LocalStack provisioning (`put-bucket-versioning`).
+   - Added pure-Go SigV4 S3 versioning operations (`ListObjectVersions`, `PresignGetObjectVersion`, `CopyObjectVersion`, `DeleteAllObjectVersions`) and `/api/files/{id}/versions*` routes.
+   - Uploading a new version writes directly to the same `S3Key` (adjusting user quota by the byte delta); restoring an older version uses `CopyObjectVersion` to create a new latest version non-destructively while preserving full revision history. Permanent delete / empty trash purges every S3 version and delete marker via `DeleteAllObjectVersions`.
+3. **Full-Stack E2E in CI (`e2e-localstack`)**:
+   - GitHub Actions runs a dedicated `e2e-localstack` job using `localstack/localstack:3.8` (`s3,dynamodb,sqs`), executing both the 11-suite live AWS API/S3/DynamoDB/SQS suite (`pnpm test:e2e:local`) and a real Chromium Playwright browser E2E suite (`pnpm test:e2e:browser`) covering registration, SSR session reload, folder creation, direct S3 upload, version upload/restore, folder sharing, password-protected public links, and logout.
