@@ -16,14 +16,17 @@ import {
   formatDate,
   getFileDownloadUrl,
   getPreviewKind,
+  getSharedFileDownloadUrl,
 } from "@/lib/drive-api";
 
 export function FilePreviewDialog({
   item,
+  sharedOwnerSub,
   onOpenChange,
   onDownload,
 }: {
   item: DriveItem | null;
+  sharedOwnerSub?: string;
   onOpenChange: (open: boolean) => void;
   onDownload: (item: DriveItem) => void;
 }) {
@@ -48,7 +51,11 @@ export function FilePreviewDialog({
     setUrl(null);
     setTextContent(null);
 
-    getFileDownloadUrl(item.id, "inline")
+    const fetchUrl = sharedOwnerSub
+      ? getSharedFileDownloadUrl(sharedOwnerSub, item.id, "inline")
+      : getFileDownloadUrl(item.id, "inline");
+
+    fetchUrl
       .then(async (res) => {
         if (cancelled) return;
         setUrl(res.url);
@@ -91,7 +98,7 @@ export function FilePreviewDialog({
     return () => {
       cancelled = true;
     };
-  }, [item]);
+  }, [item, sharedOwnerSub]);
 
   return (
     <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>

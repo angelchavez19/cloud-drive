@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 import Image from "next/image";
@@ -88,9 +89,13 @@ import {
   formatDate,
   getDriveQuota,
   getFileDownloadUrl,
+  getSharedFileDownloadUrl,
   initFileUpload,
   listDriveItems,
+  listSharedWithMe,
+  renameSharedFile,
   restoreDriveItem,
+  type SharedWithMeItem,
   trashDriveItem,
   UploadCancelledError,
   updateDriveItem,
@@ -188,13 +193,16 @@ export function DriveWorkspace({
   user: AuthUser;
   initialNotice?: string;
 }) {
-  const [navView, setNavView] = useState<"drive" | "recent" | "trash">("drive");
+  const [navView, setNavView] = useState<
+    "drive" | "recent" | "shared" | "trash"
+  >("drive");
   const [currentFolderId, setCurrentFolderId] = useState("root");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [layout, setLayout] = useState<"list" | "grid">("list");
 
   const [items, setItems] = useState<DriveItem[]>([]);
+  const [sharedItems, setSharedItems] = useState<SharedWithMeItem[]>([]);
   const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([
     { id: "root", name: "My Drive" },
   ]);
@@ -211,9 +219,15 @@ export function DriveWorkspace({
   // Dialog states
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<DriveItem | null>(null);
+  const [renameSharedOwner, setRenameSharedOwner] = useState<string | null>(
+    null,
+  );
   const [moveTarget, setMoveTarget] = useState<DriveItem | null>(null);
   const [shareTarget, setShareTarget] = useState<DriveItem | null>(null);
   const [previewTarget, setPreviewTarget] = useState<DriveItem | null>(null);
+  const [previewSharedOwner, setPreviewSharedOwner] = useState<string | null>(
+    null,
+  );
   const [securityOpen, setSecurityOpen] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState<{
     title: string;
@@ -254,13 +268,21 @@ export function DriveWorkspace({
         pendingPollAttemptsRef.current = 0;
       }
       try {
-        const res = await listDriveItems({
-          view: navView,
-          parentId: navView === "drive" ? currentFolderId : undefined,
-          q: debouncedSearch || undefined,
-        });
-        setItems(res.items);
-        setBreadcrumbs(res.breadcrumbs);
+        if (navView === "shared" && !debouncedSearch) {
+          const res = await listSharedWithMe();
+          setSharedItems(res.items);
+          setItems([]);
+          setBreadcrumbs([{ id: "root", name: "Shared with me" }]);
+        } else {
+          const res = await listDriveItems({
+            view: navView === "shared" ? "drive" : navView,
+            parentId: navView === "drive" ? currentFolderId : undefined,
+            q: debouncedSearch || undefined,
+          });
+          setItems(res.items);
+          setSharedItems([]);
+          setBreadcrumbs(res.breadcrumbs);
+        }
         if (!silent) {
           setSelectedIds(new Set());
           setFailedThumbIds(new Set());
@@ -273,6 +295,7 @@ export function DriveWorkspace({
               : "Could not load your Drive files.",
           );
           setItems([]);
+          setSharedItems([]);
         }
       } finally {
         if (!silent) {
@@ -459,9 +482,11 @@ export function DriveWorkspace({
     }
   }
 
-  async function handleDownload(item: DriveItem) {
+  async function handleDownload(item: DriveItem, sharedOwnerSub?: string) {
     try {
-      const res = await getFileDownloadUrl(item.id, "attachment");
+      const res = sharedOwnerSub
+        ? await getSharedFileDownloadUrl(sharedOwnerSub, item.id, "attachment")
+        : await getFileDownloadUrl(item.id, "attachment");
       const link = document.createElement("a");
       link.href = res.url;
       link.download = item.name;
@@ -478,7 +503,7 @@ export function DriveWorkspace({
     }
   }
 
-  function handleOpenItem(item: DriveItem) {
+  function handleOpenItem(item: DriveItem, sharedOwnerSub?: string) {
     if (navView === "trash") return;
     if (item.type === "FOLDER") {
       setNavView("drive");
@@ -486,6 +511,7 @@ export function DriveWorkspace({
       setDebouncedSearch("");
       setCurrentFolderId(item.id);
     } else {
+      setPreviewSharedOwner(sharedOwnerSub ?? null);
       setPreviewTarget(item);
     }
   }
@@ -768,6 +794,15 @@ export function DriveWorkspace({
                 }}
               />
               <SidebarButton
+                active={navView === "shared" && !debouncedSearch}
+                icon={<Users className="size-4" />}
+                label="Shared with me"
+                onClick={() => {
+                  setNavView("shared");
+                  setSearchInput("");
+                }}
+              />
+              <SidebarButton
                 active={navView === "trash" && !debouncedSearch}
                 icon={<Trash2 className="size-4" />}
                 label="Trash"
@@ -859,6 +894,14 @@ export function DriveWorkspace({
                 onClick={() => setNavView("recent")}
               >
                 Recent
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={navView === "shared" ? "secondary" : "ghost"}
+                onClick={() => setNavView("shared")}
+              >
+                Shared
               </Button>
               <Button
                 type="button"
@@ -1030,6 +1073,117 @@ export function DriveWorkspace({
               <Skeleton className="h-10 w-full" />
               <Skeleton className="h-10 w-full" />
             </div>
+          ) : navView === "shared" && !debouncedSearch ? (
+            sharedItems.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-background p-12 text-center">
+                <Users className="size-10 text-muted-foreground/60" />
+                <p className="font-medium">No files shared with you yet</p>
+                <p className="text-sm text-muted-foreground">
+                  Files others share with {user.email} will appear here.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-hidden rounded-xl border bg-background">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Name</TableHead>
+                      <TableHead className="hidden sm:table-cell">
+                        Shared by
+                      </TableHead>
+                      <TableHead>Access</TableHead>
+                      <TableHead className="hidden md:table-cell">
+                        Size
+                      </TableHead>
+                      <TableHead className="w-12 text-right">
+                        <span className="sr-only">Actions</span>
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {sharedItems.map((entry) => (
+                      <TableRow key={`${entry.ownerSub}-${entry.item.id}`}>
+                        <TableCell>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenItem(entry.item, entry.ownerSub)
+                            }
+                            className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
+                          >
+                            <ItemIcon
+                              item={entry.item}
+                              className="size-4 shrink-0"
+                            />
+                            <span className="truncate">{entry.item.name}</span>
+                          </button>
+                        </TableCell>
+                        <TableCell className="hidden text-muted-foreground sm:table-cell">
+                          {entry.ownerEmail || "CloudDrive user"}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="secondary" className="capitalize">
+                            {entry.role}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="hidden text-muted-foreground md:table-cell">
+                          {formatBytes(entry.item.size)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={`Actions for ${entry.item.name}`}
+                              >
+                                <MoreVertical className="size-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-40">
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  handleOpenItem(entry.item, entry.ownerSub)
+                                }
+                              >
+                                <Eye />
+                                Preview
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  void handleDownload(
+                                    entry.item,
+                                    entry.ownerSub,
+                                  )
+                                }
+                              >
+                                <Download />
+                                Download
+                              </DropdownMenuItem>
+                              {entry.role === "editor" && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    onSelect={() => {
+                                      setRenameSharedOwner(entry.ownerSub);
+                                      setRenameTarget(entry.item);
+                                    }}
+                                  >
+                                    <Pencil />
+                                    Rename
+                                  </DropdownMenuItem>
+                                </>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )
           ) : items.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-background p-12 text-center">
               {navView === "trash" ? (
@@ -1326,10 +1480,17 @@ export function DriveWorkspace({
       <RenameDialog
         item={renameTarget}
         onOpenChange={(open) => {
-          if (!open) setRenameTarget(null);
+          if (!open) {
+            setRenameTarget(null);
+            setRenameSharedOwner(null);
+          }
         }}
         onRename={async (item, newName) => {
-          await updateDriveItem(item.id, { name: newName });
+          if (renameSharedOwner) {
+            await renameSharedFile(renameSharedOwner, item.id, newName);
+          } else {
+            await updateDriveItem(item.id, { name: newName });
+          }
           setStatusBanner(`Renamed to "${newName}".`);
           await refreshAll();
         }}
@@ -1349,10 +1510,16 @@ export function DriveWorkspace({
 
       <FilePreviewDialog
         item={previewTarget}
+        sharedOwnerSub={previewSharedOwner ?? undefined}
         onOpenChange={(open) => {
-          if (!open) setPreviewTarget(null);
+          if (!open) {
+            setPreviewTarget(null);
+            setPreviewSharedOwner(null);
+          }
         }}
-        onDownload={(item) => void handleDownload(item)}
+        onDownload={(item) =>
+          void handleDownload(item, previewSharedOwner ?? undefined)
+        }
       />
 
       <ShareDialog

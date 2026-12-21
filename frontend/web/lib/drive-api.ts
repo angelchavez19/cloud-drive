@@ -80,6 +80,7 @@ export interface ShareLink {
   token: string;
   itemId: string;
   url: string;
+  hasPassword?: boolean;
   createdAt: string;
   expiresAt?: string;
 }
@@ -89,8 +90,27 @@ export interface PublicShareFile {
   name: string;
   mimeType?: string;
   size: number;
+  hasPassword?: boolean;
   updatedAt: string;
   expiresAt?: string;
+}
+
+export interface CollaboratorGrant {
+  ownerSub: string;
+  ownerEmail: string;
+  itemId: string;
+  email: string;
+  role: "viewer" | "editor";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedWithMeItem {
+  ownerSub: string;
+  ownerEmail: string;
+  role: "viewer" | "editor";
+  sharedAt: string;
+  item: DriveItem;
 }
 
 export interface PublicDownloadResponse {
@@ -283,12 +303,16 @@ export function getDriveQuota(): Promise<DriveQuota> {
 export function createShareLink(
   itemId: string,
   expiresInHours: number,
+  password?: string,
 ): Promise<{ share: ShareLink }> {
   return driveRequest<{ share: ShareLink }>(
     `/api/items/${encodeURIComponent(itemId)}/share`,
     {
       method: "POST",
-      body: JSON.stringify({ expiresInHours }),
+      body: JSON.stringify({
+        expiresInHours,
+        ...(password ? { password } : {}),
+      }),
     },
   );
 }
@@ -305,6 +329,66 @@ export function revokeShareLink(token: string): Promise<{ revoked: boolean }> {
   return driveRequest<{ revoked: boolean }>(
     `/api/shares/${encodeURIComponent(token)}`,
     { method: "DELETE" },
+  );
+}
+
+export function listItemCollaborators(
+  itemId: string,
+): Promise<{ collaborators: CollaboratorGrant[] }> {
+  return driveRequest<{ collaborators: CollaboratorGrant[] }>(
+    `/api/items/${encodeURIComponent(itemId)}/collaborators`,
+  );
+}
+
+export function grantCollaborator(
+  itemId: string,
+  email: string,
+  role: "viewer" | "editor",
+): Promise<{ collaborator: CollaboratorGrant }> {
+  return driveRequest<{ collaborator: CollaboratorGrant }>(
+    `/api/items/${encodeURIComponent(itemId)}/collaborators`,
+    {
+      method: "POST",
+      body: JSON.stringify({ email, role }),
+    },
+  );
+}
+
+export function revokeCollaborator(
+  itemId: string,
+  email: string,
+): Promise<{ revoked: boolean }> {
+  return driveRequest<{ revoked: boolean }>(
+    `/api/items/${encodeURIComponent(itemId)}/collaborators/${encodeURIComponent(email)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function listSharedWithMe(): Promise<{ items: SharedWithMeItem[] }> {
+  return driveRequest<{ items: SharedWithMeItem[] }>("/api/shared-with-me");
+}
+
+export function getSharedFileDownloadUrl(
+  ownerSub: string,
+  itemId: string,
+  disposition: "attachment" | "inline" = "attachment",
+): Promise<DownloadUrlResponse> {
+  return driveRequest<DownloadUrlResponse>(
+    `/api/shared/${encodeURIComponent(ownerSub)}/${encodeURIComponent(itemId)}/download-url?disposition=${disposition}`,
+  );
+}
+
+export function renameSharedFile(
+  ownerSub: string,
+  itemId: string,
+  name: string,
+): Promise<{ item: DriveItem }> {
+  return driveRequest<{ item: DriveItem }>(
+    `/api/shared/${encodeURIComponent(ownerSub)}/${encodeURIComponent(itemId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    },
   );
 }
 
@@ -334,11 +418,19 @@ export async function getPublicShare(
 export async function getPublicShareDownloadUrl(
   token: string,
   disposition: "attachment" | "inline" = "attachment",
+  password?: string,
 ): Promise<PublicDownloadResponse> {
-  const response = await fetch(
-    `${getPublicApiUrl()}/api/public/shares/${encodeURIComponent(token)}/download-url?disposition=${disposition}`,
-    { cache: "no-store" },
-  );
+  const endpoint = `${getPublicApiUrl()}/api/public/shares/${encodeURIComponent(token)}/download-url`;
+  const response = password
+    ? await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password, disposition }),
+        cache: "no-store",
+      })
+    : await fetch(`${endpoint}?disposition=${disposition}`, {
+        cache: "no-store",
+      });
   const data = (await response.json().catch(() => ({}))) as Record<
     string,
     unknown

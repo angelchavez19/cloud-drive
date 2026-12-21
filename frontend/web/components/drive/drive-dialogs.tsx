@@ -7,8 +7,11 @@ import {
   KeyRound,
   Link2,
   Loader2,
+  Lock,
   ShieldCheck,
   Trash2,
+  UserPlus,
+  Users,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -23,17 +26,22 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   type AuthUser,
   changePassword,
   getOAuthSetPasswordUrl,
 } from "@/lib/api";
 import {
+  type CollaboratorGrant,
   createShareLink,
   type DriveItem,
   formatDate,
+  grantCollaborator,
   listDriveFolders,
+  listItemCollaborators,
   listItemShares,
+  revokeCollaborator,
   revokeShareLink,
   type ShareLink,
 } from "@/lib/drive-api";
@@ -394,21 +402,35 @@ export function ShareDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const [shares, setShares] = useState<ShareLink[]>([]);
+  const [collaborators, setCollaborators] = useState<CollaboratorGrant[]>([]);
   const [loading, setLoading] = useState(false);
-  const [creating, setCreating] = useState(false);
+
+  // Public link state
+  const [creatingLink, setCreatingLink] = useState(false);
   const [expiresInHours, setExpiresInHours] = useState<number>(168);
+  const [linkPassword, setLinkPassword] = useState("");
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+
+  // People sharing state
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<"viewer" | "editor">("viewer");
+  const [inviting, setInviting] = useState(false);
+
   const [error, setError] = useState<string | null>(null);
 
-  const loadShares = useCallback(async (itemId: string) => {
+  const loadAll = useCallback(async (itemId: string) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await listItemShares(itemId);
-      setShares(res.shares);
+      const [sharesRes, collabsRes] = await Promise.all([
+        listItemShares(itemId),
+        listItemCollaborators(itemId),
+      ]);
+      setShares(sharesRes.shares);
+      setCollaborators(collabsRes.collaborators);
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Could not load share links.",
+        err instanceof Error ? err.message : "Could not load sharing settings.",
       );
     } finally {
       setLoading(false);
@@ -417,32 +439,40 @@ export function ShareDialog({
 
   useEffect(() => {
     if (item) {
-      void loadShares(item.id);
+      void loadAll(item.id);
     } else {
       setShares([]);
+      setCollaborators([]);
+      setLinkPassword("");
+      setInviteEmail("");
       setCopiedToken(null);
       setError(null);
     }
-  }, [item, loadShares]);
+  }, [item, loadAll]);
 
-  async function handleCreate() {
+  async function handleCreateLink() {
     if (!item) return;
-    setCreating(true);
+    setCreatingLink(true);
     setError(null);
     try {
-      const res = await createShareLink(item.id, expiresInHours);
+      const res = await createShareLink(
+        item.id,
+        expiresInHours,
+        linkPassword.trim() || undefined,
+      );
       setShares((prev) => [res.share, ...prev]);
+      setLinkPassword("");
       await copyToClipboard(res.share.token, res.share.url);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not create share link.",
       );
     } finally {
-      setCreating(false);
+      setCreatingLink(false);
     }
   }
 
-  async function handleRevoke(token: string) {
+  async function handleRevokeLink(token: string) {
     setError(null);
     try {
       await revokeShareLink(token);
@@ -450,6 +480,44 @@ export function ShareDialog({
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not revoke share link.",
+      );
+    }
+  }
+
+  async function handleInvite(e: FormEvent) {
+    e.preventDefault();
+    if (!item || !inviteEmail.trim()) return;
+    setInviting(true);
+    setError(null);
+    try {
+      const res = await grantCollaborator(
+        item.id,
+        inviteEmail.trim(),
+        inviteRole,
+      );
+      setCollaborators((prev) => {
+        const filtered = prev.filter((c) => c.email !== res.collaborator.email);
+        return [res.collaborator, ...filtered];
+      });
+      setInviteEmail("");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not share with user.",
+      );
+    } finally {
+      setInviting(false);
+    }
+  }
+
+  async function handleRevokeCollaborator(email: string) {
+    if (!item) return;
+    setError(null);
+    try {
+      await revokeCollaborator(item.id, email);
+      setCollaborators((prev) => prev.filter((c) => c.email !== email));
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not remove collaborator.",
       );
     }
   }
@@ -475,103 +543,233 @@ export function ShareDialog({
             Share &ldquo;{item?.name}&rdquo;
           </DialogTitle>
           <DialogDescription>
-            Anyone with an active link can preview or download this file.
+            Share with specific people by email or create a public link.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4">
-          <div className="flex items-end gap-2">
-            <div className="flex-1 space-y-1.5">
-              <label
-                htmlFor="share-expiry"
-                className="text-xs font-medium text-muted-foreground"
-              >
-                Link expiration
-              </label>
-              <select
-                id="share-expiry"
-                value={expiresInHours}
-                onChange={(e) => setExpiresInHours(Number(e.target.value))}
-                className="flex h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus-visible:border-ring"
-              >
-                <option value={24}>24 hours</option>
-                <option value={168}>7 days</option>
-                <option value={720}>30 days</option>
-                <option value={0}>Never expires</option>
-              </select>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => void handleCreate()}
-              disabled={creating}
-            >
-              {creating && <Loader2 className="animate-spin" />}
-              Create link
-            </Button>
-          </div>
+        <Tabs defaultValue="people" className="gap-4">
+          <TabsList className="grid w-full grid-cols-2">
+            <TabsTrigger value="people">
+              <Users className="size-3.5" />
+              People ({collaborators.length})
+            </TabsTrigger>
+            <TabsTrigger value="links">
+              <Link2 className="size-3.5" />
+              Public link ({shares.length})
+            </TabsTrigger>
+          </TabsList>
 
-          {error && <FieldError>{error}</FieldError>}
-
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-muted-foreground">
-              Active links ({shares.length})
-            </p>
-            {loading ? (
-              <div className="flex justify-center py-4 text-muted-foreground">
-                <Loader2 className="size-4 animate-spin" />
+          <TabsContent value="people" className="space-y-4">
+            <form onSubmit={handleInvite} className="space-y-2.5">
+              <div className="flex gap-2">
+                <Input
+                  type="email"
+                  placeholder="colleague@example.com"
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                  required
+                />
+                <select
+                  aria-label="Collaborator role"
+                  value={inviteRole}
+                  onChange={(e) =>
+                    setInviteRole(e.target.value as "viewer" | "editor")
+                  }
+                  className="h-8 rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring"
+                >
+                  <option value="viewer">Viewer</option>
+                  <option value="editor">Editor</option>
+                </select>
               </div>
-            ) : shares.length === 0 ? (
-              <p className="rounded-lg border border-dashed py-4 text-center text-xs text-muted-foreground">
-                No active share links yet.
+              <Button
+                type="submit"
+                size="sm"
+                className="w-full"
+                disabled={inviting || !inviteEmail.trim()}
+              >
+                {inviting ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <UserPlus className="size-3.5" />
+                )}
+                Share with user
+              </Button>
+            </form>
+
+            {error && <FieldError>{error}</FieldError>}
+
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-muted-foreground">
+                People with access
               </p>
-            ) : (
-              <div className="max-h-48 space-y-2 overflow-y-auto">
-                {shares.map((share) => (
-                  <div
-                    key={share.token}
-                    className="flex items-center justify-between gap-2 rounded-lg border p-2 text-xs"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <p className="truncate font-mono text-[11px]">
-                        {share.url}
-                      </p>
-                      <p className="text-muted-foreground">
-                        {share.expiresAt
-                          ? `Expires ${formatDate(share.expiresAt)}`
-                          : "No expiration"}
-                      </p>
+              {loading ? (
+                <div className="flex justify-center py-4 text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                </div>
+              ) : collaborators.length === 0 ? (
+                <p className="rounded-lg border border-dashed py-4 text-center text-xs text-muted-foreground">
+                  Not shared with anyone yet.
+                </p>
+              ) : (
+                <div className="max-h-44 space-y-2 overflow-y-auto">
+                  {collaborators.map((collab) => (
+                    <div
+                      key={collab.email}
+                      className="flex items-center justify-between gap-2 rounded-lg border p-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium">{collab.email}</p>
+                        <p className="text-muted-foreground">
+                          {collab.role === "editor"
+                            ? "Can view, download & rename"
+                            : "Can view & download"}
+                        </p>
+                      </div>
+                      <Badge variant="secondary" className="capitalize">
+                        {collab.role}
+                      </Badge>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Remove ${collab.email}`}
+                        onClick={() =>
+                          void handleRevokeCollaborator(collab.email)
+                        }
+                      >
+                        <Trash2 className="size-3.5 text-destructive" />
+                      </Button>
                     </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label="Copy link"
-                      onClick={() =>
-                        void copyToClipboard(share.token, share.url)
-                      }
-                    >
-                      {copiedToken === share.token ? (
-                        <Check className="size-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="size-3.5" />
-                      )}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label="Revoke link"
-                      onClick={() => void handleRevoke(share.token)}
-                    >
-                      <Trash2 className="size-3.5 text-destructive" />
-                    </Button>
-                  </div>
-                ))}
+                  ))}
+                </div>
+              )}
+            </div>
+          </TabsContent>
+
+          <TabsContent value="links" className="space-y-4">
+            <div className="space-y-2.5">
+              <div className="flex items-end gap-2">
+                <div className="flex-1 space-y-1">
+                  <label
+                    htmlFor="share-expiry"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    Link expiration
+                  </label>
+                  <select
+                    id="share-expiry"
+                    value={expiresInHours}
+                    onChange={(e) => setExpiresInHours(Number(e.target.value))}
+                    className="flex h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus-visible:border-ring"
+                  >
+                    <option value={24}>24 hours</option>
+                    <option value={168}>7 days</option>
+                    <option value={720}>30 days</option>
+                    <option value={0}>Never expires</option>
+                  </select>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void handleCreateLink()}
+                  disabled={creatingLink}
+                >
+                  {creatingLink && <Loader2 className="animate-spin" />}
+                  Create link
+                </Button>
               </div>
-            )}
-          </div>
-        </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="share-link-password"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  Password protection{" "}
+                  <span className="font-normal">(optional, min 4 chars)</span>
+                </label>
+                <Input
+                  id="share-link-password"
+                  type="password"
+                  placeholder="Leave empty for open link"
+                  value={linkPassword}
+                  onChange={(e) => setLinkPassword(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {error && <FieldError>{error}</FieldError>}
+
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-muted-foreground">
+                Active links ({shares.length})
+              </p>
+              {loading ? (
+                <div className="flex justify-center py-4 text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                </div>
+              ) : shares.length === 0 ? (
+                <p className="rounded-lg border border-dashed py-4 text-center text-xs text-muted-foreground">
+                  No active share links yet.
+                </p>
+              ) : (
+                <div className="max-h-44 space-y-2 overflow-y-auto">
+                  {shares.map((share) => (
+                    <div
+                      key={share.token}
+                      className="flex items-center justify-between gap-2 rounded-lg border p-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="truncate font-mono text-[11px]">
+                          {share.url}
+                        </p>
+                        <div className="flex items-center gap-1.5 text-muted-foreground">
+                          <span>
+                            {share.expiresAt
+                              ? `Expires ${formatDate(share.expiresAt)}`
+                              : "No expiration"}
+                          </span>
+                          {share.hasPassword && (
+                            <Badge
+                              variant="outline"
+                              className="h-4 px-1.5 text-[10px]"
+                            >
+                              <Lock className="size-2.5" />
+                              Password
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="Copy link"
+                        onClick={() =>
+                          void copyToClipboard(share.token, share.url)
+                        }
+                      >
+                        {copiedToken === share.token ? (
+                          <Check className="size-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="size-3.5" />
+                        )}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="Revoke link"
+                        onClick={() => void handleRevokeLink(share.token)}
+                      >
+                        <Trash2 className="size-3.5 text-destructive" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </TabsContent>
+        </Tabs>
 
         <DialogFooter showCloseButton />
       </DialogContent>

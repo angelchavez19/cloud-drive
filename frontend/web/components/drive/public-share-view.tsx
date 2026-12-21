@@ -1,8 +1,15 @@
 "use client";
 
-import { AlertCircle, Clock, Download, FileText, Loader2 } from "lucide-react";
+import {
+  AlertCircle,
+  Clock,
+  Download,
+  FileText,
+  Loader2,
+  Lock,
+} from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,6 +19,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import {
   formatBytes,
   formatDate,
@@ -23,11 +32,47 @@ import {
 
 export function PublicShareView({ token }: { token: string }) {
   const [file, setFile] = useState<PublicShareFile | null>(null);
+  const [unlocked, setUnlocked] = useState(false);
+  const [password, setPassword] = useState("");
+  const [verifiedPassword, setVerifiedPassword] = useState<string | undefined>(
+    undefined,
+  );
+  const [unlocking, setUnlocking] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const loadPreviewForFile = useCallback(
+    async (target: PublicShareFile, sharePassword?: string) => {
+      const kind = getPreviewKind(target.mimeType, target.name);
+      const dl = await getPublicShareDownloadUrl(
+        token,
+        "inline",
+        sharePassword,
+      );
+      setPreviewUrl(dl.url);
+      if (kind === "text") {
+        try {
+          const textRes = await fetch(dl.url);
+          if (textRes.ok) {
+            const raw = await textRes.text();
+            setTextContent(
+              raw.length > 200_000
+                ? `${raw.slice(0, 200_000)}\n\n... (truncated for preview)`
+                : raw,
+            );
+          }
+        } catch {
+          // Fallback to download button
+        }
+      }
+    },
+    [token],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -38,27 +83,11 @@ export function PublicShareView({ token }: { token: string }) {
       .then(async (res) => {
         if (cancelled) return;
         setFile(res.file);
-        const kind = getPreviewKind(res.file.mimeType, res.file.name);
-        if (kind !== "none") {
-          const dl = await getPublicShareDownloadUrl(token, "inline");
-          if (cancelled) return;
-          setPreviewUrl(dl.url);
-          if (kind === "text") {
-            try {
-              const textRes = await fetch(dl.url);
-              if (textRes.ok) {
-                const raw = await textRes.text();
-                if (!cancelled) {
-                  setTextContent(
-                    raw.length > 200_000
-                      ? `${raw.slice(0, 200_000)}\n\n... (truncated for preview)`
-                      : raw,
-                  );
-                }
-              }
-            } catch {
-              // Fallback to download button
-            }
+        if (!res.file.hasPassword) {
+          setUnlocked(true);
+          const kind = getPreviewKind(res.file.mimeType, res.file.name);
+          if (kind !== "none") {
+            await loadPreviewForFile(res.file);
           }
         }
       })
@@ -80,13 +109,35 @@ export function PublicShareView({ token }: { token: string }) {
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, loadPreviewForFile]);
+
+  async function handleUnlock(e: FormEvent) {
+    e.preventDefault();
+    if (!file || !password) return;
+    setUnlocking(true);
+    setUnlockError(null);
+    try {
+      await loadPreviewForFile(file, password);
+      setVerifiedPassword(password);
+      setUnlocked(true);
+    } catch (err) {
+      setUnlockError(
+        err instanceof Error ? err.message : "Incorrect password.",
+      );
+    } finally {
+      setUnlocking(false);
+    }
+  }
 
   async function handleDownload() {
     if (!file) return;
     setDownloading(true);
     try {
-      const res = await getPublicShareDownloadUrl(token, "attachment");
+      const res = await getPublicShareDownloadUrl(
+        token,
+        "attachment",
+        verifiedPassword,
+      );
       const link = document.createElement("a");
       link.href = res.url;
       link.download = file.name;
@@ -135,6 +186,49 @@ export function PublicShareView({ token }: { token: string }) {
     );
   }
 
+  if (file.hasPassword && !unlocked) {
+    return (
+      <Card className="w-full max-w-sm">
+        <CardHeader className="text-center">
+          <div className="mx-auto mb-2 flex size-10 items-center justify-center rounded-full bg-primary/10 text-primary">
+            <Lock className="size-5" />
+          </div>
+          <CardTitle className="truncate text-lg">{file.name}</CardTitle>
+          <CardDescription>
+            This shared file is password-protected ({formatBytes(file.size)}).
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handleUnlock} className="space-y-4">
+            <Field>
+              <FieldLabel htmlFor="unlock-share-password">Password</FieldLabel>
+              <Input
+                id="unlock-share-password"
+                type="password"
+                placeholder="Enter share password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoFocus
+                required
+              />
+            </Field>
+            {unlockError && (
+              <FieldError className="text-center">{unlockError}</FieldError>
+            )}
+            <Button
+              type="submit"
+              className="w-full"
+              disabled={unlocking || !password}
+            >
+              {unlocking && <Loader2 className="animate-spin" />}
+              Unlock file
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+    );
+  }
+
   const kind = getPreviewKind(file.mimeType, file.name);
 
   return (
@@ -151,6 +245,12 @@ export function PublicShareView({ token }: { token: string }) {
                 <Badge variant="secondary">
                   <Clock />
                   Expires {formatDate(file.expiresAt)}
+                </Badge>
+              )}
+              {file.hasPassword && (
+                <Badge variant="outline">
+                  <Lock />
+                  Protected
                 </Badge>
               )}
             </CardDescription>
