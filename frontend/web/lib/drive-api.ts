@@ -1,4 +1,4 @@
-import { ApiError, getPublicApiUrl } from "@/lib/api";
+import { ApiError, fetchWithAuthRefresh, getPublicApiUrl } from "@/lib/api";
 
 export type DriveView = "drive" | "recent" | "trash" | "search";
 
@@ -48,8 +48,31 @@ export interface DownloadUrlResponse {
   item: DriveItem;
 }
 
+export interface ShareLink {
+  token: string;
+  itemId: string;
+  url: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+export interface PublicShareFile {
+  token: string;
+  name: string;
+  mimeType?: string;
+  size: number;
+  updatedAt: string;
+  expiresAt?: string;
+}
+
+export interface PublicDownloadResponse {
+  url: string;
+  expiresIn: number;
+  file: PublicShareFile;
+}
+
 async function driveRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${getPublicApiUrl()}${path}`, {
+  const response = await fetchWithAuthRefresh(`${getPublicApiUrl()}${path}`, {
     ...init,
     credentials: "include",
     cache: "no-store",
@@ -180,6 +203,81 @@ export function getFileDownloadUrl(
 
 export function getDriveQuota(): Promise<DriveQuota> {
   return driveRequest<DriveQuota>("/api/storage/quota");
+}
+
+export function createShareLink(
+  itemId: string,
+  expiresInHours: number,
+): Promise<{ share: ShareLink }> {
+  return driveRequest<{ share: ShareLink }>(
+    `/api/items/${encodeURIComponent(itemId)}/share`,
+    {
+      method: "POST",
+      body: JSON.stringify({ expiresInHours }),
+    },
+  );
+}
+
+export function listItemShares(
+  itemId: string,
+): Promise<{ shares: ShareLink[] }> {
+  return driveRequest<{ shares: ShareLink[] }>(
+    `/api/items/${encodeURIComponent(itemId)}/shares`,
+  );
+}
+
+export function revokeShareLink(token: string): Promise<{ revoked: boolean }> {
+  return driveRequest<{ revoked: boolean }>(
+    `/api/shares/${encodeURIComponent(token)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function getPublicShare(
+  token: string,
+): Promise<{ file: PublicShareFile }> {
+  const response = await fetch(
+    `${getPublicApiUrl()}/api/public/shares/${encodeURIComponent(token)}`,
+    { cache: "no-store" },
+  );
+  const data = (await response.json().catch(() => ({}))) as Record<
+    string,
+    unknown
+  >;
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      typeof data.code === "string" ? data.code : "not_found",
+      typeof data.message === "string"
+        ? data.message
+        : "This shared link is invalid or has expired.",
+    );
+  }
+  return data as unknown as { file: PublicShareFile };
+}
+
+export async function getPublicShareDownloadUrl(
+  token: string,
+  disposition: "attachment" | "inline" = "attachment",
+): Promise<PublicDownloadResponse> {
+  const response = await fetch(
+    `${getPublicApiUrl()}/api/public/shares/${encodeURIComponent(token)}/download-url?disposition=${disposition}`,
+    { cache: "no-store" },
+  );
+  const data = (await response.json().catch(() => ({}))) as Record<
+    string,
+    unknown
+  >;
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      typeof data.code === "string" ? data.code : "not_found",
+      typeof data.message === "string"
+        ? data.message
+        : "Could not generate download link.",
+    );
+  }
+  return data as unknown as PublicDownloadResponse;
 }
 
 export function uploadToPresignedUrl(

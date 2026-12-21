@@ -1,7 +1,16 @@
 "use client";
 
-import { Folder, KeyRound, Loader2, ShieldCheck, Trash2 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import {
+  Check,
+  Copy,
+  Folder,
+  KeyRound,
+  Link2,
+  Loader2,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,8 +23,20 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { type AuthUser, getOAuthSetPasswordUrl } from "@/lib/api";
-import { type DriveItem, listDriveFolders } from "@/lib/drive-api";
+import {
+  type AuthUser,
+  changePassword,
+  getOAuthSetPasswordUrl,
+} from "@/lib/api";
+import {
+  createShareLink,
+  type DriveItem,
+  formatDate,
+  listDriveFolders,
+  listItemShares,
+  revokeShareLink,
+  type ShareLink,
+} from "@/lib/drive-api";
 
 export function NewFolderDialog({
   open,
@@ -365,6 +386,199 @@ export function ConfirmDeleteDialog({
   );
 }
 
+export function ShareDialog({
+  item,
+  onOpenChange,
+}: {
+  item: DriveItem | null;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [shares, setShares] = useState<ShareLink[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [expiresInHours, setExpiresInHours] = useState<number>(168);
+  const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadShares = useCallback(async (itemId: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await listItemShares(itemId);
+      setShares(res.shares);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not load share links.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (item) {
+      void loadShares(item.id);
+    } else {
+      setShares([]);
+      setCopiedToken(null);
+      setError(null);
+    }
+  }, [item, loadShares]);
+
+  async function handleCreate() {
+    if (!item) return;
+    setCreating(true);
+    setError(null);
+    try {
+      const res = await createShareLink(item.id, expiresInHours);
+      setShares((prev) => [res.share, ...prev]);
+      await copyToClipboard(res.share.token, res.share.url);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not create share link.",
+      );
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function handleRevoke(token: string) {
+    setError(null);
+    try {
+      await revokeShareLink(token);
+      setShares((prev) => prev.filter((s) => s.token !== token));
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not revoke share link.",
+      );
+    }
+  }
+
+  async function copyToClipboard(token: string, url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedToken(token);
+      setTimeout(() => {
+        setCopiedToken((curr) => (curr === token ? null : curr));
+      }, 2000);
+    } catch {
+      // Clipboard API unavailable in some non-HTTPS contexts
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Link2 className="size-4 text-primary" />
+            Share &ldquo;{item?.name}&rdquo;
+          </DialogTitle>
+          <DialogDescription>
+            Anyone with an active link can preview or download this file.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="flex items-end gap-2">
+            <div className="flex-1 space-y-1.5">
+              <label
+                htmlFor="share-expiry"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Link expiration
+              </label>
+              <select
+                id="share-expiry"
+                value={expiresInHours}
+                onChange={(e) => setExpiresInHours(Number(e.target.value))}
+                className="flex h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus-visible:border-ring"
+              >
+                <option value={24}>24 hours</option>
+                <option value={168}>7 days</option>
+                <option value={720}>30 days</option>
+                <option value={0}>Never expires</option>
+              </select>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void handleCreate()}
+              disabled={creating}
+            >
+              {creating && <Loader2 className="animate-spin" />}
+              Create link
+            </Button>
+          </div>
+
+          {error && <FieldError>{error}</FieldError>}
+
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">
+              Active links ({shares.length})
+            </p>
+            {loading ? (
+              <div className="flex justify-center py-4 text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+              </div>
+            ) : shares.length === 0 ? (
+              <p className="rounded-lg border border-dashed py-4 text-center text-xs text-muted-foreground">
+                No active share links yet.
+              </p>
+            ) : (
+              <div className="max-h-48 space-y-2 overflow-y-auto">
+                {shares.map((share) => (
+                  <div
+                    key={share.token}
+                    className="flex items-center justify-between gap-2 rounded-lg border p-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="truncate font-mono text-[11px]">
+                        {share.url}
+                      </p>
+                      <p className="text-muted-foreground">
+                        {share.expiresAt
+                          ? `Expires ${formatDate(share.expiresAt)}`
+                          : "No expiration"}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="Copy link"
+                      onClick={() =>
+                        void copyToClipboard(share.token, share.url)
+                      }
+                    >
+                      {copiedToken === share.token ? (
+                        <Check className="size-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="size-3.5" />
+                      )}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="Revoke link"
+                      onClick={() => void handleRevoke(share.token)}
+                    >
+                      <Trash2 className="size-3.5 text-destructive" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <DialogFooter showCloseButton />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function AccountSecurityDialog({
   open,
   onOpenChange,
@@ -374,12 +588,53 @@ export function AccountSecurityDialog({
   onOpenChange: (open: boolean) => void;
   user: AuthUser;
 }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPwError(null);
+      setPwSuccess(null);
+    }
+  }, [open]);
+
   const providers =
     user.providers && user.providers.length > 0
       ? user.providers
       : user.hasPassword
         ? ["password"]
         : ["Google"];
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setPwError(null);
+    setPwSuccess(null);
+    if (newPassword !== confirmPassword) {
+      setPwError("New passwords do not match.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await changePassword({ currentPassword, newPassword });
+      setPwSuccess(res.message);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch (err) {
+      setPwError(
+        err instanceof Error ? err.message : "Could not change password.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -407,10 +662,65 @@ export function AccountSecurityDialog({
           </div>
 
           {user.hasPassword ? (
-            <p className="rounded-lg bg-muted/60 p-3 text-xs text-muted-foreground">
-              Email &amp; password sign-in is enabled. You can sign in using
-              either your password or your linked Google account.
-            </p>
+            <form
+              onSubmit={handleChangePassword}
+              className="space-y-3 rounded-lg border p-3"
+            >
+              <p className="text-xs font-medium">Change password</p>
+              <Field>
+                <FieldLabel htmlFor="change-current-pw">
+                  Current password
+                </FieldLabel>
+                <Input
+                  id="change-current-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  required
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="change-new-pw">New password</FieldLabel>
+                <Input
+                  id="change-new-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="8+ chars, upper, lower, digit"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  required
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="change-confirm-pw">
+                  Confirm new password
+                </FieldLabel>
+                <Input
+                  id="change-confirm-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  required
+                />
+              </Field>
+              {pwError && <FieldError>{pwError}</FieldError>}
+              {pwSuccess && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400">
+                  {pwSuccess}
+                </p>
+              )}
+              <Button
+                type="submit"
+                size="sm"
+                className="w-full"
+                disabled={saving}
+              >
+                {saving && <Loader2 className="animate-spin" />}
+                Update password
+              </Button>
+            </form>
           ) : (
             <div className="space-y-3 rounded-lg border p-3">
               <p className="text-xs text-muted-foreground">

@@ -20,6 +20,7 @@ import {
   HardDrive,
   KeyRound,
   LayoutGrid,
+  Link2,
   List,
   Loader2,
   LogOut,
@@ -48,6 +49,7 @@ import {
   MoveDialog,
   NewFolderDialog,
   RenameDialog,
+  ShareDialog,
 } from "@/components/drive/drive-dialogs";
 import { FilePreviewDialog } from "@/components/drive/file-preview-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -205,6 +207,7 @@ export function DriveWorkspace({
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<DriveItem | null>(null);
   const [moveTarget, setMoveTarget] = useState<DriveItem | null>(null);
+  const [shareTarget, setShareTarget] = useState<DriveItem | null>(null);
   const [previewTarget, setPreviewTarget] = useState<DriveItem | null>(null);
   const [securityOpen, setSecurityOpen] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState<{
@@ -1043,6 +1046,7 @@ export function DriveWorkspace({
                           isTrash={navView === "trash"}
                           onPreview={() => setPreviewTarget(item)}
                           onDownload={() => void handleDownload(item)}
+                          onShare={() => setShareTarget(item)}
                           onRename={() => setRenameTarget(item)}
                           onMove={() => setMoveTarget(item)}
                           onTrash={() => void handleTrashItems([item.id])}
@@ -1078,6 +1082,7 @@ export function DriveWorkspace({
                       isTrash={navView === "trash"}
                       onPreview={() => setPreviewTarget(item)}
                       onDownload={() => void handleDownload(item)}
+                      onShare={() => setShareTarget(item)}
                       onRename={() => setRenameTarget(item)}
                       onMove={() => setMoveTarget(item)}
                       onTrash={() => void handleTrashItems([item.id])}
@@ -1205,6 +1210,13 @@ export function DriveWorkspace({
         onDownload={(item) => void handleDownload(item)}
       />
 
+      <ShareDialog
+        item={shareTarget}
+        onOpenChange={(open) => {
+          if (!open) setShareTarget(null);
+        }}
+      />
+
       <AccountSecurityDialog
         open={securityOpen}
         onOpenChange={setSecurityOpen}
@@ -1260,6 +1272,7 @@ function ItemActionsMenu({
   isTrash,
   onPreview,
   onDownload,
+  onShare,
   onRename,
   onMove,
   onTrash,
@@ -1270,6 +1283,7 @@ function ItemActionsMenu({
   isTrash: boolean;
   onPreview: () => void;
   onDownload: () => void;
+  onShare: () => void;
   onRename: () => void;
   onMove: () => void;
   onTrash: () => void;
@@ -1312,6 +1326,10 @@ function ItemActionsMenu({
                 <DropdownMenuItem onSelect={onDownload}>
                   <Download />
                   Download
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={onShare}>
+                  <Link2 />
+                  Share link
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
               </>
