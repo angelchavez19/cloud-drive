@@ -68,7 +68,20 @@ export async function setupStorageLocal() {
     console.log(`[storage:local] Created S3 bucket: ${bucketName}`);
   }
 
-  // 2. Configure CORS so the browser can upload/download directly with presigned URLs
+  // 2. Enable S3 Versioning for file version history
+  awsCli(
+    "s3api",
+    [
+      "put-bucket-versioning",
+      "--bucket",
+      bucketName,
+      "--versioning-configuration",
+      "Status=Enabled",
+    ],
+    region,
+  );
+
+  // 3. Configure CORS so the browser can upload/download directly with presigned URLs
   const corsConfig = JSON.stringify({
     CORSRules: [
       {

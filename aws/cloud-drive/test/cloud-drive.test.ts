@@ -111,6 +111,9 @@ describe('CloudDriveStack Cognito Auth', () => {
     const template = Template.fromStack(stack);
 
     template.hasResourceProperties('AWS::S3::Bucket', {
+      VersioningConfiguration: {
+        Status: 'Enabled',
+      },
       PublicAccessBlockConfiguration: {
         BlockPublicAcls: true,
         BlockPublicPolicy: true,

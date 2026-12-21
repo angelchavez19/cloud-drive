@@ -42,6 +42,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handl
 	mux.Handle("POST /api/files/upload-url", wrap(h.HandleInitUpload))
 	mux.Handle("POST /api/files/{id}/complete", wrap(h.HandleCompleteUpload))
 	mux.Handle("GET /api/files/{id}/download-url", wrap(h.HandleDownloadURL))
+	mux.Handle("GET /api/files/{id}/versions", wrap(h.HandleListFileVersions))
+	mux.Handle("POST /api/files/{id}/versions/upload-url", wrap(h.HandleInitFileVersionUpload))
+	mux.Handle("POST /api/files/{id}/versions/complete", wrap(h.HandleCompleteFileVersionUpload))
+	mux.Handle("GET /api/files/{id}/versions/{versionId}/download-url", wrap(h.HandleFileVersionDownloadURL))
+	mux.Handle("POST /api/files/{id}/versions/{versionId}/restore", wrap(h.HandleRestoreFileVersion))
 
 	mux.Handle("POST /api/files/multipart/init", wrap(h.HandleInitMultipartUpload))
 	mux.Handle("POST /api/files/{id}/multipart/part-urls", wrap(h.HandleMultipartPartURLs))

@@ -11,11 +11,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"cloud-drive/backend/internal/auth"
 	"cloud-drive/backend/internal/awsclient"
@@ -651,6 +653,117 @@ func TestFolderSharingInheritsPermissionsAndScopesBreadcrumbs(t *testing.T) {
 	}
 }
 
+func TestFileVersionHistoryUploadDownloadAndRestore(t *testing.T) {
+	env := newMockDriveEnv(t, 5*1024*1024, 20*1024*1024)
+	defer env.Close()
+
+	// 1. Upload v1
+	v1Bytes := []byte("version one content")
+	initRec := env.doJSON("user-v", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"parentId": RootFolderID,
+		"name":     "draft.txt",
+		"mimeType": "text/plain",
+		"size":     len(v1Bytes),
+	})
+	var initResp UploadInitResult
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	put1, _ := http.NewRequest(http.MethodPut, initResp.UploadURL, bytes.NewReader(v1Bytes))
+	put1.Header.Set("Content-Type", "text/plain")
+	resp1, err := env.server.Client().Do(put1)
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("v1 PUT failed: %v", err)
+	}
+	resp1.Body.Close()
+	if rec := env.doJSON("user-v", http.MethodPost, "/api/files/"+initResp.Item.ID+"/complete", nil); rec.Code != http.StatusOK {
+		t.Fatalf("complete v1 failed: %d", rec.Code)
+	}
+
+	// 2. Upload v2 to the same file
+	v2Bytes := []byte("version two has significantly more text content")
+	v2InitRec := env.doJSON("user-v", http.MethodPost, "/api/files/"+initResp.Item.ID+"/versions/upload-url", map[string]any{
+		"mimeType": "text/plain",
+		"size":     len(v2Bytes),
+	})
+	if v2InitRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on version upload-url, got %d: %s", v2InitRec.Code, v2InitRec.Body.String())
+	}
+	var v2Init UploadInitResult
+	_ = json.Unmarshal(v2InitRec.Body.Bytes(), &v2Init)
+	put2, _ := http.NewRequest(http.MethodPut, v2Init.UploadURL, bytes.NewReader(v2Bytes))
+	put2.Header.Set("Content-Type", "text/plain")
+	resp2, err := env.server.Client().Do(put2)
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("v2 PUT failed: %v", err)
+	}
+	resp2.Body.Close()
+	v2CompRec := env.doJSON("user-v", http.MethodPost, "/api/files/"+initResp.Item.ID+"/versions/complete", map[string]any{
+		"mimeType": "text/plain",
+	})
+	if v2CompRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 completing v2, got %d: %s", v2CompRec.Code, v2CompRec.Body.String())
+	}
+
+	// Verify quota reflects v2 size (not v1+v2)
+	qRec := env.doJSON("user-v", http.MethodGet, "/api/storage/quota", nil)
+	var quota Quota
+	_ = json.Unmarshal(qRec.Body.Bytes(), &quota)
+	if quota.UsedBytes != int64(len(v2Bytes)) || quota.FileCount != 1 {
+		t.Fatalf("unexpected quota after v2: %+v", quota)
+	}
+
+	// 3. List versions -> 2 versions, v2 latest
+	listRec := env.doJSON("user-v", http.MethodGet, "/api/files/"+initResp.Item.ID+"/versions", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing versions, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Versions []FileVersion `json:"versions"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Versions) != 2 || !listResp.Versions[0].IsLatest || listResp.Versions[0].Size != int64(len(v2Bytes)) {
+		t.Fatalf("unexpected version list: %+v", listResp.Versions)
+	}
+	v1ID := listResp.Versions[1].VersionID
+
+	// 4. Download historical v1
+	dlV1Rec := env.doJSON("user-v", http.MethodGet, "/api/files/"+initResp.Item.ID+"/versions/"+v1ID+"/download-url", nil)
+	if dlV1Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 downloading v1, got %d: %s", dlV1Rec.Code, dlV1Rec.Body.String())
+	}
+	var dlV1 DownloadURLResult
+	_ = json.Unmarshal(dlV1Rec.Body.Bytes(), &dlV1)
+	dlResp, err := env.server.Client().Get(dlV1.URL)
+	if err != nil || dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET v1 URL failed: %v", err)
+	}
+	gotV1, _ := io.ReadAll(dlResp.Body)
+	dlResp.Body.Close()
+	if !bytes.Equal(gotV1, v1Bytes) {
+		t.Fatalf("expected v1 bytes %q, got %q", v1Bytes, gotV1)
+	}
+
+	// 5. Restore v1 -> creates v3 as latest and adjusts quota back to len(v1Bytes)
+	restoreRec := env.doJSON("user-v", http.MethodPost, "/api/files/"+initResp.Item.ID+"/versions/"+v1ID+"/restore", nil)
+	if restoreRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 restoring v1, got %d: %s", restoreRec.Code, restoreRec.Body.String())
+	}
+	listAfterRec := env.doJSON("user-v", http.MethodGet, "/api/files/"+initResp.Item.ID+"/versions", nil)
+	var listAfter struct {
+		Versions []FileVersion `json:"versions"`
+	}
+	_ = json.Unmarshal(listAfterRec.Body.Bytes(), &listAfter)
+	if len(listAfter.Versions) != 3 || !listAfter.Versions[0].IsLatest || listAfter.Versions[0].Size != int64(len(v1Bytes)) {
+		t.Fatalf("expected 3 versions after restore with v1 size latest, got %+v", listAfter.Versions)
+	}
+
+	qAfterRec := env.doJSON("user-v", http.MethodGet, "/api/storage/quota", nil)
+	var quotaAfter Quota
+	_ = json.Unmarshal(qAfterRec.Body.Bytes(), &quotaAfter)
+	if quotaAfter.UsedBytes != int64(len(v1Bytes)) {
+		t.Fatalf("expected quota %d after restore, got %d", len(v1Bytes), quotaAfter.UsedBytes)
+	}
+}
+
 func TestConcurrentUploadActivationAndThumbnailUpdate(t *testing.T) {
 	env := newMockDriveEnv(t, 10*1024*1024, 50*1024*1024)
 	defer env.Close()
@@ -729,6 +842,13 @@ func TestConcurrentUploadActivationAndThumbnailUpdate(t *testing.T) {
 
 // --- In-Memory DynamoDB + S3 Mock Server ---
 
+type mockS3Version struct {
+	VersionID    string
+	Data         []byte
+	LastModified string
+	ETag         string
+}
+
 type mockDriveEnv struct {
 	t      *testing.T
 	server *httptest.Server
@@ -737,7 +857,9 @@ type mockDriveEnv struct {
 
 	mu         sync.Mutex
 	table      map[string]map[string]awsclient.AttrValue // "PK|SK" -> item
-	objects    map[string][]byte                         // "/bucket/key" -> bytes
+	objects    map[string][]byte                         // "/bucket/key" -> latest bytes
+	versions   map[string][]mockS3Version                // "/bucket/key" -> ordered oldest..newest
+	nextVerID  int
 	multiparts map[string]map[int][]byte                 // uploadID -> partNumber -> bytes
 	nextMPID   int
 }
@@ -748,6 +870,7 @@ func newMockDriveEnv(t *testing.T, maxUpload, quotaLimit int64) *mockDriveEnv {
 		t:          t,
 		table:      make(map[string]map[string]awsclient.AttrValue),
 		objects:    make(map[string][]byte),
+		versions:   make(map[string][]mockS3Version),
 		multiparts: make(map[string]map[int][]byte),
 	}
 	env.server = httptest.NewServer(http.HandlerFunc(env.serveAWS))
@@ -907,7 +1030,7 @@ func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
 				}
 				combined.Write(chunk)
 			}
-			e.objects[key] = combined.Bytes()
+			e.recordS3VersionLocked(key, combined.Bytes())
 			delete(e.multiparts, uploadID)
 			w.Header().Set("Content-Type", "application/xml")
 			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult><ETag>"assembled"</ETag></CompleteMultipartUploadResult>`))
@@ -915,7 +1038,74 @@ func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusBadRequest)
 
+	case http.MethodGet:
+		if q.Has("versions") {
+			prefix := "/test-bucket/" + strings.TrimLeft(q.Get("prefix"), "/")
+			var b strings.Builder
+			b.WriteString(`<ListVersionsResult>`)
+			for objPath, vers := range e.versions {
+				if !strings.HasPrefix(objPath, prefix) {
+					continue
+				}
+				objKey := strings.TrimPrefix(objPath, "/test-bucket/")
+				for idx, v := range vers {
+					isLatest := idx == len(vers)-1
+					fmt.Fprintf(
+						&b,
+						`<Version><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest><LastModified>%s</LastModified><ETag>"%s"</ETag><Size>%d</Size></Version>`,
+						objKey, v.VersionID, isLatest, v.LastModified, v.ETag, len(v.Data),
+					)
+				}
+			}
+			b.WriteString(`</ListVersionsResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(b.String()))
+			return
+		}
+		if verID := q.Get("versionId"); verID != "" {
+			for _, v := range e.versions[key] {
+				if v.VersionID == verID {
+					w.Header().Set("Content-Length", strconv.Itoa(len(v.Data)))
+					_, _ = w.Write(v.Data)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		data, ok := e.objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+
 	case http.MethodPut:
+		if copySrc := r.Header.Get("x-amz-copy-source"); copySrc != "" {
+			srcPath, srcQuery, _ := strings.Cut(copySrc, "?")
+			decodedPath, _ := url.PathUnescape(srcPath)
+			parsedQ, _ := url.ParseQuery(srcQuery)
+			srcVerID := parsedQ.Get("versionId")
+			var copied []byte
+			found := false
+			for _, v := range e.versions[decodedPath] {
+				if v.VersionID == srcVerID {
+					copied = append([]byte(nil), v.Data...)
+					found = true
+					break
+				}
+			}
+			if !found {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			newVerID := e.recordS3VersionLocked(key, copied)
+			w.Header().Set("x-amz-version-id", newVerID)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<CopyObjectResult><ETag>"copied"</ETag></CopyObjectResult>`))
+			return
+		}
 		data, _ := io.ReadAll(r.Body)
 		if uploadID := q.Get("uploadId"); uploadID != "" {
 			partNum, err := strconv.Atoi(q.Get("partNumber"))
@@ -930,7 +1120,8 @@ func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		e.objects[key] = data
+		verID := e.recordS3VersionLocked(key, data)
+		w.Header().Set("x-amz-version-id", verID)
 		w.WriteHeader(http.StatusOK)
 
 	case http.MethodHead:
@@ -948,12 +1139,47 @@ func (e *mockDriveEnv) handleS3(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if verID := q.Get("versionId"); verID != "" {
+			vers := e.versions[key]
+			kept := vers[:0]
+			for _, v := range vers {
+				if v.VersionID != verID {
+					kept = append(kept, v)
+				}
+			}
+			if len(kept) == 0 {
+				delete(e.versions, key)
+				delete(e.objects, key)
+			} else {
+				e.versions[key] = kept
+				e.objects[key] = kept[len(kept)-1].Data
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		delete(e.objects, key)
+		delete(e.versions, key)
 		w.WriteHeader(http.StatusNoContent)
 
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func (e *mockDriveEnv) recordS3VersionLocked(key string, data []byte) string {
+	e.nextVerID++
+	verID := fmt.Sprintf("ver-%d", e.nextVerID)
+	sum := md5.Sum(data)
+	ts := time.Now().UTC().Add(time.Duration(e.nextVerID) * time.Second).Format(time.RFC3339)
+	copied := append([]byte(nil), data...)
+	e.objects[key] = copied
+	e.versions[key] = append(e.versions[key], mockS3Version{
+		VersionID:    verID,
+		Data:         copied,
+		LastModified: ts,
+		ETag:         hex.EncodeToString(sum[:]),
+	})
+	return verID
 }
 
 func (e *mockDriveEnv) handleDynamo(w http.ResponseWriter, r *http.Request, action string) {

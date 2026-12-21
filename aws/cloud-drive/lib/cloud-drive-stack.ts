@@ -355,6 +355,7 @@ export class CloudDriveStack extends cdk.Stack {
 
     this.filesBucket = new s3.Bucket(this, 'CloudDriveFilesBucket', {
       bucketName: props.filesBucketName ?? (process.env.S3_BUCKET_NAME || undefined),
+      versioned: true,
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       enforceSSL: true,
@@ -375,6 +376,11 @@ export class CloudDriveStack extends cdk.Stack {
         {
           id: 'AbortIncompleteMultipartUploads',
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
+        },
+        {
+          id: 'ExpireOldFileVersions',
+          noncurrentVersionsToRetain: 10,
+          noncurrentVersionExpiration: cdk.Duration.days(90),
         },
       ],
       removalPolicy: dataRemovalPolicy,

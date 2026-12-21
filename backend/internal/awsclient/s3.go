@@ -36,6 +36,15 @@ type S3ObjectMetadata struct {
 	ContentLength int64
 	ContentType   string
 	ETag          string
+	VersionID     string
+}
+
+type S3ObjectVersion struct {
+	VersionID    string
+	LastModified string
+	Size         int64
+	ETag         string
+	IsLatest     bool
 }
 
 type S3Client struct {
@@ -69,6 +78,29 @@ func (c *S3Client) resolveCreds(ctx context.Context) (Credentials, error) {
 		return c.cfg.Credentials, nil
 	}
 	return Credentials{}, errors.New("AWS credentials are not configured")
+}
+
+func (c *S3Client) bucketURL(public bool) string {
+	endpoint := c.cfg.Endpoint
+	if public {
+		endpoint = c.cfg.PublicEndpoint
+	}
+
+	if endpoint != "" {
+		base := strings.TrimRight(endpoint, "/")
+		if c.cfg.ForcePathStyle {
+			return fmt.Sprintf("%s/%s", base, c.cfg.Bucket)
+		}
+		if parsed, err := url.Parse(base); err == nil {
+			return fmt.Sprintf("%s://%s.%s", parsed.Scheme, c.cfg.Bucket, parsed.Host)
+		}
+		return fmt.Sprintf("%s/%s", base, c.cfg.Bucket)
+	}
+
+	if c.cfg.ForcePathStyle {
+		return fmt.Sprintf("https://s3.%s.amazonaws.com/%s", c.cfg.Region, c.cfg.Bucket)
+	}
+	return fmt.Sprintf("https://%s.s3.%s.amazonaws.com", c.cfg.Bucket, c.cfg.Region)
 }
 
 func (c *S3Client) objectURL(key string, public bool) string {
@@ -126,6 +158,10 @@ func (c *S3Client) PresignPutObject(key, contentType string, contentLength int64
 }
 
 func (c *S3Client) PresignGetObject(key, responseDisposition, responseContentType string, expires time.Duration) (string, error) {
+	return c.PresignGetObjectVersion(key, "", responseDisposition, responseContentType, expires)
+}
+
+func (c *S3Client) PresignGetObjectVersion(key, versionID, responseDisposition, responseContentType string, expires time.Duration) (string, error) {
 	creds, err := c.resolveCreds(context.Background())
 	if err != nil {
 		return "", errors.New("AWS credentials are required to sign S3 URLs")
@@ -135,6 +171,9 @@ func (c *S3Client) PresignGetObject(key, responseDisposition, responseContentTyp
 	}
 
 	extra := url.Values{}
+	if strings.TrimSpace(versionID) != "" {
+		extra.Set("versionId", strings.TrimSpace(versionID))
+	}
 	if strings.TrimSpace(responseDisposition) != "" {
 		extra.Set("response-content-disposition", responseDisposition)
 	}
@@ -193,7 +232,205 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (*S3ObjectMetadat
 		ContentLength: length,
 		ContentType:   resp.Header.Get("Content-Type"),
 		ETag:          strings.Trim(resp.Header.Get("ETag"), `"`),
+		VersionID:     strings.TrimSpace(resp.Header.Get("x-amz-version-id")),
 	}, nil
+}
+
+type listVersionsEntry struct {
+	Key          string `xml:"Key"`
+	VersionID    string `xml:"VersionId"`
+	IsLatest     bool   `xml:"IsLatest"`
+	LastModified string `xml:"LastModified"`
+	ETag         string `xml:"ETag"`
+	Size         int64  `xml:"Size"`
+}
+
+func (c *S3Client) listRawVersions(ctx context.Context, key string) ([]listVersionsEntry, []listVersionsEntry, error) {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
+		return nil, nil, errors.New("AWS credentials are required for S3 ListObjectVersions")
+	}
+	if c.cfg.Bucket == "" {
+		return nil, nil, errors.New("S3 bucket name is not configured")
+	}
+
+	cleanKey := strings.TrimLeft(key, "/")
+	q := url.Values{}
+	q.Set("prefix", cleanKey)
+	q.Set("versions", "")
+	rawURL := c.bucketURL(false) + "?" + q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("S3 ListObjectVersions: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading S3 ListObjectVersions response: %w", err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("S3 ListObjectVersions returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var parsed struct {
+		Versions      []listVersionsEntry `xml:"Version"`
+		DeleteMarkers []listVersionsEntry `xml:"DeleteMarker"`
+	}
+	if err := xml.Unmarshal(body, &parsed); err != nil {
+		return nil, nil, fmt.Errorf("decoding S3 ListObjectVersions XML: %w", err)
+	}
+
+	var versions []listVersionsEntry
+	for _, v := range parsed.Versions {
+		if strings.TrimLeft(v.Key, "/") == cleanKey {
+			versions = append(versions, v)
+		}
+	}
+	var markers []listVersionsEntry
+	for _, m := range parsed.DeleteMarkers {
+		if strings.TrimLeft(m.Key, "/") == cleanKey {
+			markers = append(markers, m)
+		}
+	}
+	return versions, markers, nil
+}
+
+func (c *S3Client) ListObjectVersions(ctx context.Context, key string) ([]S3ObjectVersion, error) {
+	rawVersions, _, err := c.listRawVersions(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]S3ObjectVersion, 0, len(rawVersions))
+	for _, v := range rawVersions {
+		out = append(out, S3ObjectVersion{
+			VersionID:    v.VersionID,
+			LastModified: v.LastModified,
+			Size:         v.Size,
+			ETag:         strings.Trim(v.ETag, `"`),
+			IsLatest:     v.IsLatest,
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].IsLatest != out[j].IsLatest {
+			return out[i].IsLatest
+		}
+		return out[i].LastModified > out[j].LastModified
+	})
+	return out, nil
+}
+
+func (c *S3Client) CopyObjectVersion(ctx context.Context, key, sourceVersionID, contentType string) (string, error) {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
+		return "", errors.New("AWS credentials are required for S3 CopyObject")
+	}
+	if c.cfg.Bucket == "" || strings.TrimSpace(sourceVersionID) == "" {
+		return "", errors.New("bucket and sourceVersionID are required for CopyObjectVersion")
+	}
+
+	cleanKey := strings.TrimLeft(key, "/")
+	escapedKey := escapeS3Path(cleanKey)
+	copySource := fmt.Sprintf("/%s/%s?versionId=%s", c.cfg.Bucket, escapedKey, url.QueryEscape(strings.TrimSpace(sourceVersionID)))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.objectURL(cleanKey, false), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("x-amz-copy-source", copySource)
+	if strings.TrimSpace(contentType) != "" {
+		req.Header.Set("x-amz-metadata-directive", "REPLACE")
+		req.Header.Set("Content-Type", strings.TrimSpace(contentType))
+	}
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("S3 CopyObjectVersion: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("reading S3 CopyObjectVersion response: %w", err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", ErrObjectNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("S3 CopyObjectVersion returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return strings.TrimSpace(resp.Header.Get("x-amz-version-id")), nil
+}
+
+func escapeS3Path(key string) string {
+	parts := strings.Split(key, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func (c *S3Client) DeleteObjectVersion(ctx context.Context, key, versionID string) error {
+	creds, err := c.resolveCreds(ctx)
+	if err != nil {
+		return errors.New("AWS credentials are required for S3 DeleteObject")
+	}
+
+	rawURL := c.objectURL(key, false)
+	if strings.TrimSpace(versionID) != "" {
+		q := url.Values{}
+		q.Set("versionId", strings.TrimSpace(versionID))
+		rawURL += "?" + q.Encode()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	SignRequest(req, nil, c.cfg.Region, s3ServiceName, creds, c.nowFunc(), true)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("S3 DeleteObject: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return fmt.Errorf("S3 DeleteObject returned status %d", resp.StatusCode)
+}
+
+// DeleteAllObjectVersions permanently purges every version and delete marker
+// for a key on versioned buckets, falling back to DeleteObject if unversioned.
+func (c *S3Client) DeleteAllObjectVersions(ctx context.Context, key string) error {
+	versions, markers, err := c.listRawVersions(ctx, key)
+	if err != nil || (len(versions) == 0 && len(markers) == 0) {
+		return c.DeleteObject(ctx, key)
+	}
+	for _, v := range versions {
+		if err := c.DeleteObjectVersion(ctx, key, v.VersionID); err != nil {
+			return err
+		}
+	}
+	for _, m := range markers {
+		if err := c.DeleteObjectVersion(ctx, key, m.VersionID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *S3Client) DeleteObject(ctx context.Context, key string) error {

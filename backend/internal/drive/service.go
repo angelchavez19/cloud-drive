@@ -558,11 +558,11 @@ func (s *Service) DeleteItemPermanently(ctx context.Context, userSub, itemID str
 	var deletedFiles int64
 	for _, node := range subtree {
 		if node.Type == ItemTypeFile && node.S3Key != "" {
-			if err := s.s3.DeleteObject(ctx, node.S3Key); err != nil {
+			if err := s.s3.DeleteAllObjectVersions(ctx, node.S3Key); err != nil {
 				return err
 			}
 			if node.ThumbnailKey != "" {
-				_ = s.s3.DeleteObject(ctx, node.ThumbnailKey)
+				_ = s.s3.DeleteAllObjectVersions(ctx, node.ThumbnailKey)
 			}
 			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
 			s.deleteCollaboratorsForItemBestEffort(ctx, userSub, node.ID)
@@ -570,6 +570,8 @@ func (s *Service) DeleteItemPermanently(ctx context.Context, userSub, itemID str
 				freedBytes += node.Size
 				deletedFiles++
 			}
+		} else if node.Type == ItemTypeFolder {
+			s.deleteCollaboratorsForItemBestEffort(ctx, userSub, node.ID)
 		}
 		if err := s.store.DeleteItem(ctx, userSub, node.ID); err != nil {
 			return err
@@ -593,16 +595,18 @@ func (s *Service) EmptyTrash(ctx context.Context, userSub string) (int, error) {
 	var deletedFiles int64
 	for _, node := range trashed {
 		if node.Type == ItemTypeFile && node.S3Key != "" {
-			if err := s.s3.DeleteObject(ctx, node.S3Key); err != nil {
+			if err := s.s3.DeleteAllObjectVersions(ctx, node.S3Key); err != nil {
 				return 0, err
 			}
 			if node.ThumbnailKey != "" {
-				_ = s.s3.DeleteObject(ctx, node.ThumbnailKey)
+				_ = s.s3.DeleteAllObjectVersions(ctx, node.ThumbnailKey)
 			}
 			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
 			s.deleteCollaboratorsForItemBestEffort(ctx, userSub, node.ID)
 			freedBytes += node.Size
 			deletedFiles++
+		} else if node.Type == ItemTypeFolder {
+			s.deleteCollaboratorsForItemBestEffort(ctx, userSub, node.ID)
 		}
 		if err := s.store.DeleteItem(ctx, userSub, node.ID); err != nil {
 			return 0, err
