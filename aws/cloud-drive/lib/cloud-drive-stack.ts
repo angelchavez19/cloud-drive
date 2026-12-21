@@ -288,6 +288,7 @@ export class CloudDriveStack extends cdk.Stack {
         name: 'SK',
         type: dynamodb.AttributeType.STRING,
       },
+      timeToLiveAttribute: 'ttl',
       globalSecondaryIndexes: [
         {
           indexName: 'GSI1',

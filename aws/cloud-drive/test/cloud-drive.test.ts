@@ -138,6 +138,10 @@ describe('CloudDriveStack Cognito Auth', () => {
 
     template.hasResourceProperties('AWS::DynamoDB::GlobalTable', {
       TableName: 'cloud-drive-items',
+      TimeToLiveSpecification: {
+        AttributeName: 'ttl',
+        Enabled: true,
+      },
       KeySchema: [
         { AttributeName: 'PK', KeyType: 'HASH' },
         { AttributeName: 'SK', KeyType: 'RANGE' },

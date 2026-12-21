@@ -144,6 +144,23 @@ export async function setupStorageLocal() {
     console.log(`[storage:local] Created DynamoDB table: ${tableName}`);
   }
 
+  // Enable TTL attribute ("ttl") for automatic cleanup of rate-limit buckets and step-up tokens.
+  try {
+    awsCli(
+      "dynamodb",
+      [
+        "update-time-to-live",
+        "--table-name",
+        tableName,
+        "--time-to-live-specification",
+        "Enabled=true,AttributeName=ttl",
+      ],
+      region,
+    );
+  } catch {
+    // Ignore if TTL is already enabled on an existing LocalStack table.
+  }
+
   // 4. Ensure SQS thumbnail queue + DLQ exist and subscribe to S3 ObjectCreated (prefix: users/)
   const dlqResp = awsCli(
     "sqs",
