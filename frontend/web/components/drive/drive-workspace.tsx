@@ -92,7 +92,9 @@ import {
   listDriveItems,
   restoreDriveItem,
   trashDriveItem,
+  UploadCancelledError,
   updateDriveItem,
+  uploadFileMultipart,
   uploadToPresignedUrl,
 } from "@/lib/drive-api";
 
@@ -107,7 +109,10 @@ interface UploadTask {
   localId: string;
   name: string;
   progress: number;
-  status: "uploading" | "done" | "error";
+  status: "uploading" | "done" | "cancelled" | "error";
+  multipart?: boolean;
+  completedParts?: number;
+  totalParts?: number;
   error?: string;
 }
 
@@ -220,7 +225,10 @@ export function DriveWorkspace({
   // Drag & drop + Upload queue
   const [isDragging, setIsDragging] = useState(false);
   const [uploads, setUploads] = useState<UploadTask[]>([]);
+  const [failedThumbIds, setFailedThumbIds] = useState<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pendingPollAttemptsRef = useRef(0);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -238,31 +246,59 @@ export function DriveWorkspace({
     }
   }, []);
 
-  const loadItems = useCallback(async () => {
-    setLoading(true);
-    setErrorBanner(null);
-    try {
-      const res = await listDriveItems({
-        view: navView,
-        parentId: navView === "drive" ? currentFolderId : undefined,
-        q: debouncedSearch || undefined,
-      });
-      setItems(res.items);
-      setBreadcrumbs(res.breadcrumbs);
-      setSelectedIds(new Set());
-    } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "Could not load your Drive files.",
-      );
-      setItems([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [navView, currentFolderId, debouncedSearch]);
+  const loadItems = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setErrorBanner(null);
+        pendingPollAttemptsRef.current = 0;
+      }
+      try {
+        const res = await listDriveItems({
+          view: navView,
+          parentId: navView === "drive" ? currentFolderId : undefined,
+          q: debouncedSearch || undefined,
+        });
+        setItems(res.items);
+        setBreadcrumbs(res.breadcrumbs);
+        if (!silent) {
+          setSelectedIds(new Set());
+          setFailedThumbIds(new Set());
+        }
+      } catch (err) {
+        if (!silent) {
+          setErrorBanner(
+            err instanceof Error
+              ? err.message
+              : "Could not load your Drive files.",
+          );
+          setItems([]);
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [navView, currentFolderId, debouncedSearch],
+  );
 
   useEffect(() => {
     void loadItems();
   }, [loadItems]);
+
+  // Lightly poll for newly generated thumbnails while any visible item is PENDING.
+  useEffect(() => {
+    const hasPending = items.some((it) => it.thumbnailStatus === "PENDING");
+    if (!hasPending || pendingPollAttemptsRef.current >= 4) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      pendingPollAttemptsRef.current += 1;
+      void loadItems(true);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [items, loadItems]);
 
   useEffect(() => {
     void loadQuota();
@@ -272,43 +308,91 @@ export function DriveWorkspace({
     await Promise.all([loadItems(), loadQuota()]);
   }, [loadItems, loadQuota]);
 
+  const handleCancelUpload = useCallback((localId: string) => {
+    const controller = uploadControllersRef.current.get(localId);
+    if (controller) {
+      controller.abort();
+      uploadControllersRef.current.delete(localId);
+    }
+  }, []);
+
   const handleUploadFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
       if (files.length === 0) return;
 
       const targetParent = navView === "drive" ? currentFolderId : "root";
+      const multipartThreshold =
+        quota?.multipartThresholdBytes ?? 20 * 1024 * 1024;
 
       for (const file of files) {
         const localId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const useMultipart = file.size >= multipartThreshold && file.size > 0;
+        const controller = new AbortController();
+        uploadControllersRef.current.set(localId, controller);
+
         setUploads((prev) => [
-          { localId, name: file.name, progress: 0, status: "uploading" },
+          {
+            localId,
+            name: file.name,
+            progress: 0,
+            status: "uploading",
+            multipart: useMultipart,
+          },
           ...prev,
         ]);
 
         try {
-          const mimeType = file.type || "application/octet-stream";
-          const init = await initFileUpload({
-            parentId: targetParent,
-            name: file.name,
-            mimeType,
-            size: file.size,
-          });
+          if (useMultipart) {
+            await uploadFileMultipart({
+              parentId: targetParent,
+              file,
+              signal: controller.signal,
+              onProgress: ({ percent, completedParts, totalParts }) => {
+                setUploads((prev) =>
+                  prev.map((u) =>
+                    u.localId === localId
+                      ? {
+                          ...u,
+                          progress: percent,
+                          completedParts,
+                          totalParts,
+                        }
+                      : u,
+                  ),
+                );
+              },
+            });
+          } else {
+            const mimeType = file.type || "application/octet-stream";
+            const init = await initFileUpload({
+              parentId: targetParent,
+              name: file.name,
+              mimeType,
+              size: file.size,
+            });
 
-          await uploadToPresignedUrl(
-            init.uploadUrl,
-            file,
-            init.headers,
-            (progress) => {
-              setUploads((prev) =>
-                prev.map((u) =>
-                  u.localId === localId ? { ...u, progress } : u,
-                ),
-              );
-            },
-          );
+            await uploadToPresignedUrl(
+              init.uploadUrl,
+              file,
+              init.headers,
+              (loaded, total) => {
+                const progress =
+                  total > 0
+                    ? Math.min(100, Math.round((loaded / total) * 100))
+                    : 100;
+                setUploads((prev) =>
+                  prev.map((u) =>
+                    u.localId === localId ? { ...u, progress } : u,
+                  ),
+                );
+              },
+              controller.signal,
+            );
 
-          await completeFileUpload(init.item.id);
+            await completeFileUpload(init.item.id);
+          }
+
           setUploads((prev) =>
             prev.map((u) =>
               u.localId === localId
@@ -318,22 +402,32 @@ export function DriveWorkspace({
           );
           await refreshAll();
         } catch (err) {
-          setUploads((prev) =>
-            prev.map((u) =>
-              u.localId === localId
-                ? {
-                    ...u,
-                    status: "error",
-                    error:
-                      err instanceof Error ? err.message : "Upload failed.",
-                  }
-                : u,
-            ),
-          );
+          if (err instanceof UploadCancelledError) {
+            setUploads((prev) =>
+              prev.map((u) =>
+                u.localId === localId ? { ...u, status: "cancelled" } : u,
+              ),
+            );
+          } else {
+            setUploads((prev) =>
+              prev.map((u) =>
+                u.localId === localId
+                  ? {
+                      ...u,
+                      status: "error",
+                      error:
+                        err instanceof Error ? err.message : "Upload failed.",
+                    }
+                  : u,
+              ),
+            );
+          }
+        } finally {
+          uploadControllersRef.current.delete(localId);
         }
       }
     },
-    [navView, currentFolderId, refreshAll],
+    [navView, currentFolderId, quota?.multipartThresholdBytes, refreshAll],
   );
 
   function handleFileInputChange(e: ChangeEvent<HTMLInputElement>) {
@@ -1095,9 +1189,40 @@ export function DriveWorkspace({
                   <button
                     type="button"
                     onClick={() => handleOpenItem(item)}
-                    className="flex flex-col items-start gap-2 text-left"
+                    className="flex flex-col items-start gap-2.5 text-left"
                   >
-                    <ItemIcon item={item} className="size-8" />
+                    <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-lg bg-muted/50">
+                      {item.type === "FILE" &&
+                      item.thumbnailUrl &&
+                      !failedThumbIds.has(item.id) ? (
+                        // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
+                        <img
+                          src={item.thumbnailUrl}
+                          alt={item.name}
+                          loading="lazy"
+                          onError={() =>
+                            setFailedThumbIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(item.id);
+                              return next;
+                            })
+                          }
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                        />
+                      ) : (
+                        <>
+                          <ItemIcon item={item} className="size-10" />
+                          {item.thumbnailStatus === "PENDING" && (
+                            <span
+                              title="Generating thumbnail"
+                              className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
+                            >
+                              <Loader2 className="size-3 animate-spin" />
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
                     <div className="w-full space-y-0.5">
                       <p className="truncate text-sm font-medium">
                         {item.name}
@@ -1139,23 +1264,43 @@ export function DriveWorkspace({
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-medium">{task.name}</span>
                   {task.status === "uploading" ? (
-                    <span className="flex items-center gap-1 text-muted-foreground">
+                    <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
                       <Loader2 className="size-3 animate-spin" />
-                      {task.progress}%
+                      <span>{task.progress}%</span>
+                      <button
+                        type="button"
+                        aria-label={`Cancel upload of ${task.name}`}
+                        onClick={() => handleCancelUpload(task.localId)}
+                        className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <X className="size-3" />
+                      </button>
                     </span>
                   ) : task.status === "done" ? (
                     <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600" />
+                  ) : task.status === "cancelled" ? (
+                    <span className="shrink-0 text-muted-foreground">
+                      Cancelled
+                    </span>
                   ) : (
                     <AlertCircle className="size-3.5 shrink-0 text-destructive" />
                   )}
                 </div>
                 {task.status === "uploading" && (
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full bg-primary transition-all"
-                      style={{ width: `${task.progress}%` }}
-                    />
-                  </div>
+                  <>
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full bg-primary transition-all"
+                        style={{ width: `${task.progress}%` }}
+                      />
+                    </div>
+                    {task.multipart && task.totalParts && (
+                      <p className="text-[11px] text-muted-foreground">
+                        Multipart · {task.completedParts ?? 0}/{task.totalParts}{" "}
+                        parts
+                      </p>
+                    )}
+                  </>
                 )}
                 {task.error && <p className="text-destructive">{task.error}</p>}
               </div>

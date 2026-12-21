@@ -10,6 +10,8 @@ export interface DriveItem {
   mimeType?: string;
   size: number;
   status: "PENDING" | "ACTIVE" | "TRASHED";
+  thumbnailStatus?: "NONE" | "PENDING" | "READY" | "FAILED";
+  thumbnailUrl?: string;
   createdAt: string;
   updatedAt: string;
   trashedAt?: string;
@@ -25,6 +27,8 @@ export interface DriveQuota {
   limitBytes: number;
   fileCount: number;
   maxUploadBytes: number;
+  multipartThresholdBytes?: number;
+  multipartPartSizeBytes?: number;
 }
 
 export interface ListItemsResponse {
@@ -40,6 +44,30 @@ export interface UploadInitResponse {
   method: string;
   headers: Record<string, string>;
   expiresIn: number;
+}
+
+export interface MultipartInitResponse {
+  item: DriveItem;
+  partSize: number;
+  totalParts: number;
+}
+
+export interface MultipartPartUrl {
+  partNumber: number;
+  uploadUrl: string;
+  expiresIn: number;
+}
+
+export interface CompletedPart {
+  partNumber: number;
+  etag: string;
+}
+
+export class UploadCancelledError extends Error {
+  constructor() {
+    super("Upload cancelled.");
+    this.name = "UploadCancelledError";
+  }
 }
 
 export interface DownloadUrlResponse {
@@ -192,6 +220,53 @@ export function completeFileUpload(id: string): Promise<{ item: DriveItem }> {
   );
 }
 
+export function initMultipartUpload(input: {
+  parentId: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}): Promise<MultipartInitResponse> {
+  return driveRequest<MultipartInitResponse>("/api/files/multipart/init", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function getMultipartPartUrls(
+  id: string,
+  parts: Array<{ partNumber: number; size: number }>,
+): Promise<{ parts: MultipartPartUrl[] }> {
+  return driveRequest<{ parts: MultipartPartUrl[] }>(
+    `/api/files/${encodeURIComponent(id)}/multipart/part-urls`,
+    {
+      method: "POST",
+      body: JSON.stringify({ parts }),
+    },
+  );
+}
+
+export function completeMultipartUpload(
+  id: string,
+  parts: CompletedPart[],
+): Promise<{ item: DriveItem }> {
+  return driveRequest<{ item: DriveItem }>(
+    `/api/files/${encodeURIComponent(id)}/multipart/complete`,
+    {
+      method: "POST",
+      body: JSON.stringify({ parts }),
+    },
+  );
+}
+
+export function abortMultipartUpload(
+  id: string,
+): Promise<{ aborted: boolean }> {
+  return driveRequest<{ aborted: boolean }>(
+    `/api/files/${encodeURIComponent(id)}/multipart/abort`,
+    { method: "POST" },
+  );
+}
+
 export function getFileDownloadUrl(
   id: string,
   disposition: "attachment" | "inline" = "attachment",
@@ -282,11 +357,17 @@ export async function getPublicShareDownloadUrl(
 
 export function uploadToPresignedUrl(
   uploadUrl: string,
-  file: File,
+  body: Blob,
   headers: Record<string, string>,
-  onProgress?: (percent: number) => void,
-): Promise<void> {
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
+  signal?: AbortSignal,
+): Promise<{ etag: string }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new UploadCancelledError());
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", uploadUrl, true);
     for (const [key, value] of Object.entries(headers)) {
@@ -295,24 +376,36 @@ export function uploadToPresignedUrl(
       }
     }
 
+    const handleAbort = () => {
+      xhr.abort();
+    };
+    signal?.addEventListener("abort", handleAbort, { once: true });
+
+    const cleanup = () => {
+      signal?.removeEventListener("abort", handleAbort);
+    };
+
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0 && onProgress) {
-        onProgress(
-          Math.min(100, Math.round((event.loaded / event.total) * 100)),
-        );
+      if (onProgress) {
+        const total =
+          event.lengthComputable && event.total > 0 ? event.total : body.size;
+        onProgress(Math.min(event.loaded, total), total);
       }
     };
 
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress?.(100);
-        resolve();
+        onProgress?.(body.size, body.size);
+        const etag = (xhr.getResponseHeader("ETag") || "").trim();
+        resolve({ etag });
       } else {
         reject(new Error(`Storage upload failed (HTTP ${xhr.status}).`));
       }
     };
 
     xhr.onerror = () => {
+      cleanup();
       reject(
         new Error(
           "Network error while uploading to S3. Check CORS and storage connectivity.",
@@ -320,8 +413,168 @@ export function uploadToPresignedUrl(
       );
     };
 
-    xhr.send(file);
+    xhr.onabort = () => {
+      cleanup();
+      reject(new UploadCancelledError());
+    };
+
+    xhr.send(body);
   });
+}
+
+export interface MultipartProgress {
+  percent: number;
+  completedParts: number;
+  totalParts: number;
+}
+
+export async function uploadFileMultipart(options: {
+  parentId: string;
+  file: File;
+  signal?: AbortSignal;
+  concurrency?: number;
+  onProgress?: (progress: MultipartProgress) => void;
+}): Promise<DriveItem> {
+  const { parentId, file, signal, concurrency = 3, onProgress } = options;
+  const mimeType = file.type || "application/octet-stream";
+
+  const init = await initMultipartUpload({
+    parentId,
+    name: file.name,
+    mimeType,
+    size: file.size,
+  });
+
+  const { item, partSize, totalParts } = init;
+  const completedParts: CompletedPart[] = [];
+  const loadedByPart = new Map<number, number>();
+  let completedCount = 0;
+
+  const emitProgress = () => {
+    if (!onProgress) return;
+    let totalLoaded = 0;
+    for (const bytes of loadedByPart.values()) {
+      totalLoaded += bytes;
+    }
+    const percent =
+      file.size > 0
+        ? Math.min(99, Math.round((totalLoaded / file.size) * 100))
+        : 100;
+    onProgress({
+      percent,
+      completedParts: completedCount,
+      totalParts,
+    });
+  };
+
+  try {
+    const batchSize = 10;
+    for (
+      let batchStart = 1;
+      batchStart <= totalParts;
+      batchStart += batchSize
+    ) {
+      if (signal?.aborted) {
+        throw new UploadCancelledError();
+      }
+
+      const batchEnd = Math.min(totalParts, batchStart + batchSize - 1);
+      const partRequests: Array<{ partNumber: number; size: number }> = [];
+      for (let partNumber = batchStart; partNumber <= batchEnd; partNumber++) {
+        const start = (partNumber - 1) * partSize;
+        const end = Math.min(file.size, start + partSize);
+        partRequests.push({ partNumber, size: end - start });
+      }
+
+      const { parts: presignedBatch } = await getMultipartPartUrls(
+        item.id,
+        partRequests,
+      );
+
+      let cursor = 0;
+      const workerCount = Math.min(concurrency, presignedBatch.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= presignedBatch.length) return;
+
+          const partInfo = presignedBatch[idx];
+          const start = (partInfo.partNumber - 1) * partSize;
+          const end = Math.min(file.size, start + partSize);
+          const chunk = file.slice(start, end);
+
+          let etag = "";
+          let lastError: unknown;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (signal?.aborted) {
+              throw new UploadCancelledError();
+            }
+            try {
+              const res = await uploadToPresignedUrl(
+                partInfo.uploadUrl,
+                chunk,
+                {},
+                (loaded) => {
+                  loadedByPart.set(partInfo.partNumber, loaded);
+                  emitProgress();
+                },
+                signal,
+              );
+              etag = res.etag;
+              break;
+            } catch (err) {
+              if (err instanceof UploadCancelledError || signal?.aborted) {
+                throw new UploadCancelledError();
+              }
+              lastError = err;
+              if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+              }
+            }
+          }
+
+          if (!etag) {
+            throw (
+              lastError ??
+              new Error(
+                `Missing ETag header for part ${partInfo.partNumber}. Ensure S3 CORS exposes the ETag header.`,
+              )
+            );
+          }
+
+          loadedByPart.set(partInfo.partNumber, chunk.size);
+          completedCount += 1;
+          completedParts.push({
+            partNumber: partInfo.partNumber,
+            etag,
+          });
+          emitProgress();
+        }
+      });
+
+      await Promise.all(workers);
+    }
+
+    if (signal?.aborted) {
+      throw new UploadCancelledError();
+    }
+
+    const { item: finalized } = await completeMultipartUpload(
+      item.id,
+      completedParts,
+    );
+    onProgress?.({
+      percent: 100,
+      completedParts: totalParts,
+      totalParts,
+    });
+    return finalized;
+  } catch (err) {
+    // Always clean up S3 multipart upload & DynamoDB PENDING record on failure or cancel.
+    await abortMultipartUpload(item.id).catch(() => {});
+    throw err;
+  }
 }
 
 export function formatBytes(bytes: number): string {
