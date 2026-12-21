@@ -164,6 +164,23 @@ type SharedWithMeItem struct {
 	Item       Item   `json:"item"`
 }
 
+type SharedFolderListResult struct {
+	Items       []Item       `json:"items"`
+	Breadcrumbs []Breadcrumb `json:"breadcrumbs"`
+	Folder      Item         `json:"folder"`
+	OwnerSub    string       `json:"ownerSub"`
+	OwnerEmail  string       `json:"ownerEmail"`
+	Role        string       `json:"role"`
+}
+
+type FileVersion struct {
+	VersionID    string `json:"versionId"`
+	Size         int64  `json:"size"`
+	ETag         string `json:"etag,omitempty"`
+	LastModified string `json:"lastModified"`
+	IsLatest     bool   `json:"isLatest"`
+}
+
 func validateItemName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if name == "" {

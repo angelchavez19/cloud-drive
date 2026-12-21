@@ -547,6 +547,110 @@ func TestPasswordProtectedShareAndEmailCollaboratorRoles(t *testing.T) {
 	}
 }
 
+func TestFolderSharingInheritsPermissionsAndScopesBreadcrumbs(t *testing.T) {
+	env := newMockDriveEnv(t, 5*1024*1024, 20*1024*1024)
+	defer env.Close()
+
+	// Owner creates PrivateRoot -> TeamDocs -> Subfolder -> spec.txt
+	privateRoot := env.createFolder(t, "user-a", RootFolderID, "PrivateRoot")
+	teamDocs := env.createFolder(t, "user-a", privateRoot.ID, "TeamDocs")
+	subfolder := env.createFolder(t, "user-a", teamDocs.ID, "Subfolder")
+
+	payload := []byte("team architecture specification")
+	initRec := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"parentId": subfolder.ID,
+		"name":     "spec.txt",
+		"mimeType": "text/plain",
+		"size":     len(payload),
+	})
+	var initResp UploadInitResult
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	putReq, _ := http.NewRequest(http.MethodPut, initResp.UploadURL, bytes.NewReader(payload))
+	putReq.Header.Set("Content-Type", "text/plain")
+	putResp, err := env.server.Client().Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT spec.txt failed: %v", err)
+	}
+	putResp.Body.Close()
+	compRec := env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/complete", nil)
+	if compRec.Code != http.StatusOK {
+		t.Fatalf("complete failed: %d", compRec.Code)
+	}
+
+	// Share TeamDocs folder with user-b as viewer
+	grantRec := env.doJSON("user-a", http.MethodPost, "/api/items/"+teamDocs.ID+"/collaborators", map[string]any{
+		"email": "user-b@example.com",
+		"role":  "viewer",
+	})
+	if grantRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 sharing folder, got %d: %s", grantRec.Code, grantRec.Body.String())
+	}
+
+	// user-b sees TeamDocs folder in /api/shared-with-me
+	swmRec := env.doJSON("user-b", http.MethodGet, "/api/shared-with-me", nil)
+	if swmRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 shared-with-me, got %d", swmRec.Code)
+	}
+	var swmResp struct {
+		Items []SharedWithMeItem `json:"items"`
+	}
+	_ = json.Unmarshal(swmRec.Body.Bytes(), &swmResp)
+	if len(swmResp.Items) != 1 || swmResp.Items[0].Item.Type != ItemTypeFolder || swmResp.Items[0].Item.ID != teamDocs.ID {
+		t.Fatalf("expected shared TeamDocs folder, got %+v", swmResp.Items)
+	}
+
+	// user-b browses nested Subfolder -> breadcrumbs must NOT leak PrivateRoot
+	subRec := env.doJSON("user-b", http.MethodGet, "/api/shared/user-a/"+subfolder.ID+"/items", nil)
+	if subRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing shared subfolder, got %d: %s", subRec.Code, subRec.Body.String())
+	}
+	var subResp SharedFolderListResult
+	_ = json.Unmarshal(subRec.Body.Bytes(), &subResp)
+	if len(subResp.Breadcrumbs) != 2 || subResp.Breadcrumbs[0].Name != "TeamDocs" || subResp.Breadcrumbs[1].Name != "Subfolder" {
+		t.Fatalf("expected scoped breadcrumbs [TeamDocs, Subfolder], got %+v", subResp.Breadcrumbs)
+	}
+	if len(subResp.Items) != 1 || subResp.Items[0].Name != "spec.txt" {
+		t.Fatalf("expected spec.txt inside shared subfolder, got %+v", subResp.Items)
+	}
+
+	// user-b downloads nested file via inherited viewer access, but cannot rename (403)
+	dlRec := env.doJSON("user-b", http.MethodGet, "/api/shared/user-a/"+initResp.Item.ID+"/download-url", nil)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 downloading file inside shared folder, got %d", dlRec.Code)
+	}
+	denyRename := env.doJSON("user-b", http.MethodPatch, "/api/shared/user-a/"+initResp.Item.ID, map[string]any{
+		"name": "blocked.txt",
+	})
+	if denyRename.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer rename inside shared folder, got %d", denyRename.Code)
+	}
+
+	// Upgrade folder grant to editor -> user-b can rename nested file
+	upRec := env.doJSON("user-a", http.MethodPost, "/api/items/"+teamDocs.ID+"/collaborators", map[string]any{
+		"email": "user-b@example.com",
+		"role":  "editor",
+	})
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 upgrading folder grant, got %d", upRec.Code)
+	}
+	okRename := env.doJSON("user-b", http.MethodPatch, "/api/shared/user-a/"+initResp.Item.ID, map[string]any{
+		"name": "spec-v2.txt",
+	})
+	if okRename.Code != http.StatusOK {
+		t.Fatalf("expected 200 for editor rename inside shared folder, got %d: %s", okRename.Code, okRename.Body.String())
+	}
+
+	// Trashing the shared folder immediately revokes subtree access
+	trashRec := env.doJSON("user-a", http.MethodDelete, "/api/items/"+teamDocs.ID, nil)
+	if trashRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 trashing TeamDocs, got %d", trashRec.Code)
+	}
+	revokedSub := env.doJSON("user-b", http.MethodGet, "/api/shared/user-a/"+subfolder.ID+"/items", nil)
+	if revokedSub.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after shared folder trashed, got %d", revokedSub.Code)
+	}
+}
+
 func TestConcurrentUploadActivationAndThumbnailUpdate(t *testing.T) {
 	env := newMockDriveEnv(t, 10*1024*1024, 50*1024*1024)
 	defer env.Close()

@@ -123,8 +123,8 @@ func (s *Service) GrantCollaborator(ctx context.Context, ownerSub, ownerEmail, i
 	if !ok || item.Status != StatusActive {
 		return CollaboratorGrant{}, ErrNotFound
 	}
-	if item.Type != ItemTypeFile {
-		return CollaboratorGrant{}, ErrNotAFile
+	if item.Type != ItemTypeFile && item.Type != ItemTypeFolder {
+		return CollaboratorGrant{}, ErrInvalidInput
 	}
 
 	now := s.nowFunc().UTC().Format(time.RFC3339)
@@ -185,10 +185,13 @@ func (s *Service) ListSharedWithMe(ctx context.Context, recipientEmail string, e
 	out := make([]SharedWithMeItem, 0, len(grants))
 	for _, g := range grants {
 		item, ok, err := s.store.GetItem(ctx, g.OwnerSub, g.ItemID)
-		if err != nil || !ok || item.Type != ItemTypeFile || item.Status != StatusActive {
+		if err != nil || !ok || item.Status != StatusActive {
 			continue
 		}
-		if item.ThumbnailStatus == ThumbnailStatusReady && item.ThumbnailKey != "" {
+		if item.Type != ItemTypeFile && item.Type != ItemTypeFolder {
+			continue
+		}
+		if item.Type == ItemTypeFile && item.ThumbnailStatus == ThumbnailStatusReady && item.ThumbnailKey != "" {
 			if signed, err := s.s3.PresignGetObject(item.ThumbnailKey, "inline", "image/jpeg", thumbnailPresignTTL); err == nil {
 				item.ThumbnailURL = signed
 			}
@@ -204,28 +207,122 @@ func (s *Service) ListSharedWithMe(ctx context.Context, recipientEmail string, e
 	return out, nil
 }
 
-func (s *Service) GetSharedDownloadURL(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, itemID, disposition string) (DownloadURLResult, error) {
+// resolveSharedAccess resolves direct or inherited folder collaborator access for
+// (ownerSub, itemID). It returns the target item, the effective grant (highest
+// privilege along the active ancestor chain), and the path of active items from
+// the nearest/highest granted root down to itemID for scoped breadcrumbs.
+func (s *Service) resolveSharedAccess(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, itemID string) (Item, CollaboratorGrant, []Item, error) {
 	if !emailVerified || strings.TrimSpace(recipientEmail) == "" {
-		return DownloadURLResult{}, ErrForbidden
+		return Item{}, CollaboratorGrant{}, nil, ErrForbidden
 	}
-	if _, ok, err := s.store.GetCollaboratorGrant(ctx, ownerSub, itemID, recipientEmail); err != nil {
+
+	target, ok, err := s.store.GetItem(ctx, ownerSub, itemID)
+	if err != nil {
+		return Item{}, CollaboratorGrant{}, nil, err
+	}
+	if !ok || target.Status != StatusActive {
+		return Item{}, CollaboratorGrant{}, nil, ErrNotFound
+	}
+
+	// Walk from target up to root to check direct and inherited folder grants.
+	chain := []Item{target}
+	visited := map[string]struct{}{target.ID: {}}
+	curr := target
+	for curr.ParentID != "" && curr.ParentID != RootFolderID && len(chain) < 64 {
+		if _, seen := visited[curr.ParentID]; seen {
+			break
+		}
+		parent, found, err := s.store.GetItem(ctx, ownerSub, curr.ParentID)
+		if err != nil {
+			return Item{}, CollaboratorGrant{}, nil, err
+		}
+		if !found || parent.Status != StatusActive {
+			// An ancestor folder was trashed or removed, revoking subtree access.
+			return Item{}, CollaboratorGrant{}, nil, ErrNotFound
+		}
+		visited[parent.ID] = struct{}{}
+		chain = append(chain, parent)
+		curr = parent
+	}
+
+	var bestGrant CollaboratorGrant
+	foundGrant := false
+	highestGrantIdx := -1
+
+	for i, node := range chain {
+		grant, exists, err := s.store.GetCollaboratorGrant(ctx, ownerSub, node.ID, recipientEmail)
+		if err != nil {
+			return Item{}, CollaboratorGrant{}, nil, err
+		}
+		if !exists {
+			continue
+		}
+		highestGrantIdx = i
+		if !foundGrant || (bestGrant.Role != RoleEditor && grant.Role == RoleEditor) {
+			bestGrant = grant
+			foundGrant = true
+		}
+	}
+
+	if !foundGrant {
+		return Item{}, CollaboratorGrant{}, nil, ErrNotFound
+	}
+
+	// Scoped ancestry from the highest granted folder down to target (never leaking parents above the shared root).
+	scoped := make([]Item, 0, highestGrantIdx+1)
+	for i := highestGrantIdx; i >= 0; i-- {
+		scoped = append(scoped, chain[i])
+	}
+	return target, bestGrant, scoped, nil
+}
+
+func (s *Service) ListSharedFolderItems(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, folderID string) (SharedFolderListResult, error) {
+	folder, grant, scopedPath, err := s.resolveSharedAccess(ctx, recipientEmail, emailVerified, ownerSub, folderID)
+	if err != nil {
+		return SharedFolderListResult{}, err
+	}
+	if folder.Type != ItemTypeFolder {
+		return SharedFolderListResult{}, fmt.Errorf("%w: shared item is not a folder", ErrInvalidInput)
+	}
+
+	children, err := s.store.ListChildrenByStatus(ctx, ownerSub, folder.ID, StatusActive)
+	if err != nil {
+		return SharedFolderListResult{}, err
+	}
+	for i := range children {
+		if children[i].Type == ItemTypeFile && children[i].ThumbnailStatus == ThumbnailStatusReady && children[i].ThumbnailKey != "" {
+			if signed, err := s.s3.PresignGetObject(children[i].ThumbnailKey, "inline", "image/jpeg", thumbnailPresignTTL); err == nil {
+				children[i].ThumbnailURL = signed
+			}
+		}
+	}
+
+	breadcrumbs := make([]Breadcrumb, 0, len(scopedPath))
+	for _, node := range scopedPath {
+		breadcrumbs = append(breadcrumbs, Breadcrumb{ID: node.ID, Name: node.Name})
+	}
+
+	return SharedFolderListResult{
+		Items:       children,
+		Breadcrumbs: breadcrumbs,
+		Folder:      folder,
+		OwnerSub:    ownerSub,
+		OwnerEmail:  grant.OwnerEmail,
+		Role:        grant.Role,
+	}, nil
+}
+
+func (s *Service) GetSharedDownloadURL(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, itemID, disposition string) (DownloadURLResult, error) {
+	if _, _, _, err := s.resolveSharedAccess(ctx, recipientEmail, emailVerified, ownerSub, itemID); err != nil {
 		return DownloadURLResult{}, err
-	} else if !ok {
-		return DownloadURLResult{}, ErrNotFound
 	}
 	return s.GetDownloadURL(ctx, ownerSub, itemID, disposition)
 }
 
 func (s *Service) UpdateSharedItem(ctx context.Context, recipientEmail string, emailVerified bool, ownerSub, itemID, newName string) (Item, error) {
-	if !emailVerified || strings.TrimSpace(recipientEmail) == "" {
-		return Item{}, ErrForbidden
-	}
-	grant, ok, err := s.store.GetCollaboratorGrant(ctx, ownerSub, itemID, recipientEmail)
+	_, grant, _, err := s.resolveSharedAccess(ctx, recipientEmail, emailVerified, ownerSub, itemID)
 	if err != nil {
 		return Item{}, err
-	}
-	if !ok {
-		return Item{}, ErrNotFound
 	}
 	if grant.Role != RoleEditor {
 		return Item{}, ErrForbidden
@@ -303,6 +400,21 @@ func (h *Handler) HandleListSharedWithMe(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) HandleListSharedFolderItems(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, false)
+	if !ok {
+		return
+	}
+	ownerSub := strings.TrimSpace(r.PathValue("ownerSub"))
+	folderID := strings.TrimSpace(r.PathValue("id"))
+	res, err := h.service.ListSharedFolderItems(r.Context(), user.Email, user.EmailVerified, ownerSub, folderID)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) HandleSharedDownloadURL(w http.ResponseWriter, r *http.Request) {

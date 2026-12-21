@@ -57,6 +57,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handl
 	mux.Handle("DELETE /api/items/{id}/collaborators/{email}", wrap(h.HandleRevokeCollaborator))
 
 	mux.Handle("GET /api/shared-with-me", wrap(h.HandleListSharedWithMe))
+	mux.Handle("GET /api/shared/{ownerSub}/{id}/items", wrap(h.HandleListSharedFolderItems))
 	mux.Handle("GET /api/shared/{ownerSub}/{id}/download-url", wrap(h.HandleSharedDownloadURL))
 	mux.Handle("PATCH /api/shared/{ownerSub}/{id}", wrap(h.HandleUpdateSharedItem))
 
