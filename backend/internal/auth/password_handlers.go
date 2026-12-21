@@ -35,6 +35,21 @@ type passwordSetupRequest struct {
 	Password string `json:"password"`
 }
 
+type forgotPasswordRequest struct {
+	Email string `json:"email"`
+}
+
+type resetPasswordRequest struct {
+	Email       string `json:"email"`
+	Code        string `json:"code"`
+	NewPassword string `json:"newPassword"`
+}
+
+type changePasswordRequest struct {
+	CurrentPassword string `json:"currentPassword"`
+	NewPassword     string `json:"newPassword"`
+}
+
 func (h *Handler) HandlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	if !h.enforcePostSecurity(w, r, "password_login") {
 		return
@@ -372,6 +387,218 @@ func (h *Handler) HandleResendConfirmation(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sent":    true,
 		"message": "If an unverified account exists for this email, a new verification code has been sent.",
+	})
+}
+
+func (h *Handler) HandleForgotPassword(w http.ResponseWriter, r *http.Request) {
+	if !h.enforcePostSecurity(w, r, "forgot_password") {
+		return
+	}
+	if missing := h.cfg.MissingCognitoIDPVars(); len(missing) > 0 {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"code":    "missing_config",
+			"message": "Cognito environment variables are not configured.",
+		})
+		return
+	}
+
+	var req forgotPasswordRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	email := normalizeEmail(req.Email)
+	if !isValidEmail(email) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "invalid_email",
+			"message": "Please provide a valid email address.",
+		})
+		return
+	}
+
+	if err := h.cognito.ForgotPassword(r.Context(), email); err != nil {
+		if apiErr, ok := asCognitoError(err); ok && (apiErr.IsType("LimitExceededException") || apiErr.IsType("TooManyRequestsException")) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"code":    "rate_limited",
+				"message": "Too many reset requests. Please wait before trying again.",
+			})
+			return
+		}
+		// Generic response avoids leaking whether the email exists or is OAuth-only.
+		log.Printf("ForgotPassword error for %s: %v", email, err)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sent":    true,
+		"message": "If a password-enabled account exists for this email, a reset code has been sent.",
+	})
+}
+
+func (h *Handler) HandleResetPassword(w http.ResponseWriter, r *http.Request) {
+	if !h.enforcePostSecurity(w, r, "reset_password") {
+		return
+	}
+	if missing := h.cfg.MissingCognitoIDPVars(); len(missing) > 0 {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"code":    "missing_config",
+			"message": "Cognito environment variables are not configured.",
+		})
+		return
+	}
+
+	var req resetPasswordRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	email := normalizeEmail(req.Email)
+	code := strings.TrimSpace(req.Code)
+	if !isValidEmail(email) || code == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "invalid_request",
+			"message": "Please provide your email and reset code.",
+		})
+		return
+	}
+	if err := validatePassword(req.NewPassword); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "invalid_password",
+			"message": err.Error(),
+		})
+		return
+	}
+
+	if err := h.cognito.ConfirmForgotPassword(r.Context(), email, code, req.NewPassword); err != nil {
+		if apiErr, ok := asCognitoError(err); ok {
+			switch {
+			case apiErr.IsType("CodeMismatchException"):
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"code":    "invalid_code",
+					"message": "Invalid reset code. Please check the code and try again.",
+				})
+				return
+			case apiErr.IsType("ExpiredCodeException"):
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"code":    "expired_code",
+					"message": "Reset code has expired. Please request a new one.",
+				})
+				return
+			case apiErr.IsType("InvalidPasswordException"):
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"code":    "invalid_password",
+					"message": apiErr.Message,
+				})
+				return
+			case apiErr.IsType("LimitExceededException"), apiErr.IsType("TooManyRequestsException"):
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"code":    "rate_limited",
+					"message": "Too many attempts. Please try again shortly.",
+				})
+				return
+			}
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "reset_failed",
+			"message": "Could not reset password. Please check your code and try again.",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reset":   true,
+		"message": "Password reset successfully. You can now sign in with your new password.",
+	})
+}
+
+func (h *Handler) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if !h.enforcePostSecurity(w, r, "change_password") {
+		return
+	}
+	if missing := h.cfg.MissingCognitoIDPVars(); len(missing) > 0 {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"code":    "missing_config",
+			"message": "Cognito environment variables are not configured.",
+		})
+		return
+	}
+
+	if _, ok := h.authenticateRequest(r); !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"code":    "unauthorized",
+			"message": "Please sign in first.",
+		})
+		return
+	}
+
+	accessToken := readCookieValue(r, cookieAccessToken)
+	if accessToken == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"code":    "unauthorized",
+			"message": "Missing access token. Please sign in again.",
+		})
+		return
+	}
+
+	var req changePasswordRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	if req.CurrentPassword == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "invalid_request",
+			"message": "Please enter your current password.",
+		})
+		return
+	}
+	if err := validatePassword(req.NewPassword); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "invalid_password",
+			"message": err.Error(),
+		})
+		return
+	}
+	if req.CurrentPassword == req.NewPassword {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "invalid_password",
+			"message": "New password must be different from your current password.",
+		})
+		return
+	}
+
+	if err := h.cognito.ChangePassword(r.Context(), accessToken, req.CurrentPassword, req.NewPassword); err != nil {
+		if apiErr, ok := asCognitoError(err); ok {
+			switch {
+			case apiErr.IsType("NotAuthorizedException"):
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"code":    "invalid_current_password",
+					"message": "Current password is incorrect.",
+				})
+				return
+			case apiErr.IsType("InvalidPasswordException"):
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"code":    "invalid_password",
+					"message": apiErr.Message,
+				})
+				return
+			case apiErr.IsType("LimitExceededException"), apiErr.IsType("TooManyRequestsException"):
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"code":    "rate_limited",
+					"message": "Too many attempts. Please try again shortly.",
+				})
+				return
+			}
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":    "change_failed",
+			"message": "Could not update password. Make sure you signed in with email and password or re-authenticate.",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"changed": true,
+		"message": "Password updated successfully.",
 	})
 }
 

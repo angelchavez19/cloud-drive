@@ -241,6 +241,49 @@ func (c *CognitoClient) ResendConfirmationCode(ctx context.Context, email string
 	return c.callIDP(ctx, "ResendConfirmationCode", payload, nil, false)
 }
 
+func (c *CognitoClient) ForgotPassword(ctx context.Context, email string) error {
+	payload := map[string]any{
+		"ClientId": c.cfg.CognitoClientID,
+		"Username": email,
+	}
+	if hash := c.secretHash(email); hash != "" {
+		payload["SecretHash"] = hash
+	}
+	return c.callIDP(ctx, "ForgotPassword", payload, nil, false)
+}
+
+func (c *CognitoClient) ConfirmForgotPassword(ctx context.Context, email, code, newPassword string) error {
+	payload := map[string]any{
+		"ClientId":         c.cfg.CognitoClientID,
+		"Username":         email,
+		"ConfirmationCode": code,
+		"Password":         newPassword,
+	}
+	if hash := c.secretHash(email); hash != "" {
+		payload["SecretHash"] = hash
+	}
+	return c.callIDP(ctx, "ConfirmForgotPassword", payload, nil, false)
+}
+
+func (c *CognitoClient) ChangePassword(ctx context.Context, accessToken, previousPassword, proposedPassword string) error {
+	payload := map[string]any{
+		"AccessToken":      accessToken,
+		"PreviousPassword": previousPassword,
+		"ProposedPassword": proposedPassword,
+	}
+	return c.callIDP(ctx, "ChangePassword", payload, nil, false)
+}
+
+func (c *CognitoClient) GlobalSignOut(ctx context.Context, accessToken string) error {
+	if strings.TrimSpace(accessToken) == "" {
+		return nil
+	}
+	payload := map[string]any{
+		"AccessToken": accessToken,
+	}
+	return c.callIDP(ctx, "GlobalSignOut", payload, nil, false)
+}
+
 func (c *CognitoClient) InitiatePasswordAuth(ctx context.Context, email, password string) (*TokenResponse, error) {
 	authParams := map[string]string{
 		"USERNAME": email,

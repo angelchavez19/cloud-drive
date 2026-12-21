@@ -570,6 +570,88 @@ func TestSigV4SigningAddsExpectedAuthorizationHeader(t *testing.T) {
 	}
 }
 
+func TestForgotResetChangePasswordAndGlobalSignOut(t *testing.T) {
+	env := newMockAuthEnv(t)
+	defer env.Close()
+
+	env.seedUser(mockCognitoUser{
+		Username:      "bob@example.com",
+		UserStatus:    "CONFIRMED",
+		Email:         "bob@example.com",
+		Password:      "OldPassword1",
+		EmailVerified: true,
+	})
+
+	// 1. Forgot password returns generic 200 even for non-existent email
+	forgotMissing := newJSONPostRequest("/auth/password/forgot", map[string]string{
+		"email": "nobody@example.com",
+	})
+	forgotMissingRec := httptest.NewRecorder()
+	env.handler.HandleForgotPassword(forgotMissingRec, forgotMissing)
+	if forgotMissingRec.Code != http.StatusOK {
+		t.Fatalf("expected generic 200 on forgot password, got %d", forgotMissingRec.Code)
+	}
+
+	forgotReq := newJSONPostRequest("/auth/password/forgot", map[string]string{
+		"email": "bob@example.com",
+	})
+	forgotRec := httptest.NewRecorder()
+	env.handler.HandleForgotPassword(forgotRec, forgotReq)
+	if forgotRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on forgot password, got %d", forgotRec.Code)
+	}
+
+	// 2. Confirm reset with code updates password
+	resetReq := newJSONPostRequest("/auth/password/reset", map[string]string{
+		"email":       "bob@example.com",
+		"code":        "654321",
+		"newPassword": "ResetPassword1",
+	})
+	resetRec := httptest.NewRecorder()
+	env.handler.HandleResetPassword(resetRec, resetReq)
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on reset password, got %d: %s", resetRec.Code, resetRec.Body.String())
+	}
+
+	// 3. Login with the reset password
+	loginReq := newJSONPostRequest("/auth/login/password", map[string]string{
+		"email":    "bob@example.com",
+		"password": "ResetPassword1",
+	})
+	loginRec := httptest.NewRecorder()
+	env.handler.HandlePasswordLogin(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 logging in with reset password, got %d", loginRec.Code)
+	}
+	idCookie := findCookie(loginRec.Result().Cookies(), cookieIDToken)
+	accessCookie := findCookie(loginRec.Result().Cookies(), cookieAccessToken)
+
+	// 4. Authenticated change password succeeds
+	changeReq := newJSONPostRequest("/auth/password/change", map[string]string{
+		"currentPassword": "ResetPassword1",
+		"newPassword":     "FinalPassword1",
+	})
+	changeReq.AddCookie(idCookie)
+	changeReq.AddCookie(accessCookie)
+	changeRec := httptest.NewRecorder()
+	env.handler.HandleChangePassword(changeRec, changeReq)
+	if changeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on change password, got %d: %s", changeRec.Code, changeRec.Body.String())
+	}
+
+	// 5. Logout triggers GlobalSignOut and clears session cookies
+	logoutReq := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	logoutReq.AddCookie(accessCookie)
+	logoutRec := httptest.NewRecorder()
+	env.handler.HandleLogout(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 on logout, got %d", logoutRec.Code)
+	}
+	if !env.globalSignedOut {
+		t.Fatalf("expected GlobalSignOut to be called on logout")
+	}
+}
+
 // --- Test Harness ---
 
 type mockCognitoUser struct {
@@ -597,6 +679,7 @@ type mockAuthEnv struct {
 	mu              sync.Mutex
 	users           map[string]*mockCognitoUser
 	links           map[string]string // "ProviderName:ProviderUserID" -> nativeUsername
+	globalSignedOut bool
 	onTokenExchange func() idTokenClaims
 }
 
@@ -902,6 +985,47 @@ func (e *mockAuthEnv) handleCognitoIDP(w http.ResponseWriter, r *http.Request, a
 		_ = json.NewEncoder(w).Encode(map[string]any{})
 
 	case "AdminUpdateUserAttributes":
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "ForgotPassword":
+		username, _ := body["Username"].(string)
+		if _, ok := e.users[username]; !ok {
+			writeMockCognitoError(w, "UserNotFoundException", "User not found")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "ConfirmForgotPassword":
+		username, _ := body["Username"].(string)
+		code, _ := body["ConfirmationCode"].(string)
+		password, _ := body["Password"].(string)
+		u, ok := e.users[username]
+		if !ok || code != "654321" {
+			writeMockCognitoError(w, "CodeMismatchException", "Invalid reset code")
+			return
+		}
+		u.Password = password
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "ChangePassword":
+		prev, _ := body["PreviousPassword"].(string)
+		next, _ := body["ProposedPassword"].(string)
+		var matched *mockCognitoUser
+		for _, u := range e.users {
+			if u.Password == prev {
+				matched = u
+				break
+			}
+		}
+		if matched == nil {
+			writeMockCognitoError(w, "NotAuthorizedException", "Incorrect username or password.")
+			return
+		}
+		matched.Password = next
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+
+	case "GlobalSignOut":
+		e.globalSignedOut = true
 		_ = json.NewEncoder(w).Encode(map[string]any{})
 
 	default:

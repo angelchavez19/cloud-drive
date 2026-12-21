@@ -65,6 +65,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/register", h.HandleRegister)
 	mux.HandleFunc("POST /auth/confirm", h.HandleConfirmSignUp)
 	mux.HandleFunc("POST /auth/confirm/resend", h.HandleResendConfirmation)
+	mux.HandleFunc("POST /auth/password/forgot", h.HandleForgotPassword)
+	mux.HandleFunc("POST /auth/password/reset", h.HandleResetPassword)
+	mux.HandleFunc("POST /auth/password/change", h.HandleChangePassword)
 	mux.HandleFunc("GET /auth/password/setup/status", h.HandlePasswordSetupStatus)
 	mux.HandleFunc("POST /auth/password/setup", h.HandlePasswordSetup)
 }
@@ -237,6 +240,12 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if accessToken := readCookieValue(r, cookieAccessToken); accessToken != "" && len(h.cfg.MissingCognitoIDPVars()) == 0 {
+		if err := h.cognito.GlobalSignOut(r.Context(), accessToken); err != nil {
+			log.Printf("GlobalSignOut warning during logout: %v", err)
+		}
+	}
+
 	h.clearPasswordSetupCookie(w, r)
 	h.clearSessionCookies(w)
 
