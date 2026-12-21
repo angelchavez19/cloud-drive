@@ -6,12 +6,21 @@ export interface AuthUser {
   emailVerified?: boolean;
   username?: string;
   hasPassword?: boolean;
+  mfaEnabled?: boolean;
   providers?: string[];
 }
 
 export interface AuthResponse {
   authenticated: boolean;
+  mfaRequired?: boolean;
+  challengeName?: string;
+  message?: string;
   user?: AuthUser;
+}
+
+export interface MfaSetupResponse {
+  secretCode: string;
+  otpauthUrl: string;
 }
 
 export interface RegisterResponse {
@@ -265,6 +274,52 @@ export function changePassword(input: {
     {
       method: "POST",
       body: JSON.stringify(input),
+    },
+    { autoRefresh: true },
+  );
+}
+
+export function verifyLoginMfa(code: string): Promise<AuthResponse> {
+  return apiRequest<AuthResponse>("/auth/login/mfa", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+}
+
+export function startMfaSetup(): Promise<MfaSetupResponse> {
+  return apiRequest<MfaSetupResponse>(
+    "/auth/mfa/setup",
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+    { autoRefresh: true },
+  );
+}
+
+export function verifyMfaSetup(
+  code: string,
+  deviceName?: string,
+): Promise<{ mfaEnabled: boolean; message: string }> {
+  return apiRequest<{ mfaEnabled: boolean; message: string }>(
+    "/auth/mfa/verify",
+    {
+      method: "POST",
+      body: JSON.stringify({ code, ...(deviceName ? { deviceName } : {}) }),
+    },
+    { autoRefresh: true },
+  );
+}
+
+export function disableMfa(input?: {
+  currentPassword?: string;
+  code?: string;
+}): Promise<{ mfaEnabled: boolean; message: string }> {
+  return apiRequest<{ mfaEnabled: boolean; message: string }>(
+    "/auth/mfa/disable",
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
     },
     { autoRefresh: true },
   );

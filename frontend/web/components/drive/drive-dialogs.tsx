@@ -12,11 +12,13 @@ import {
   Lock,
   RotateCcw,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   UserPlus,
   Users,
 } from "lucide-react";
+import QRCode from "qrcode";
 import {
   type ChangeEvent,
   type FormEvent,
@@ -41,7 +43,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   type AuthUser,
   changePassword,
+  disableMfa,
   getOAuthSetPasswordUrl,
+  startMfaSetup,
+  verifyMfaSetup,
 } from "@/lib/api";
 import {
   type CollaboratorGrant,
@@ -1038,6 +1043,22 @@ export function AccountSecurityDialog({
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSuccess, setPwSuccess] = useState<string | null>(null);
 
+  // TOTP MFA state
+  const [mfaEnabled, setMfaEnabled] = useState(Boolean(user.mfaEnabled));
+  const [mfaStep, setMfaStep] = useState<"idle" | "setup" | "disable">("idle");
+  const [mfaSecret, setMfaSecret] = useState("");
+  const [mfaQrDataUrl, setMfaQrDataUrl] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
+  const [mfaDisablePassword, setMfaDisablePassword] = useState("");
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [mfaSuccess, setMfaSuccess] = useState<string | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
+  useEffect(() => {
+    setMfaEnabled(Boolean(user.mfaEnabled));
+  }, [user.mfaEnabled]);
+
   useEffect(() => {
     if (!open) {
       setCurrentPassword("");
@@ -1045,8 +1066,94 @@ export function AccountSecurityDialog({
       setConfirmPassword("");
       setPwError(null);
       setPwSuccess(null);
+      setMfaStep("idle");
+      setMfaSecret("");
+      setMfaQrDataUrl("");
+      setMfaCode("");
+      setMfaDisablePassword("");
+      setMfaError(null);
+      setMfaSuccess(null);
+      setCopiedSecret(false);
     }
   }, [open]);
+
+  async function handleStartMfaSetup() {
+    setMfaBusy(true);
+    setMfaError(null);
+    setMfaSuccess(null);
+    try {
+      const res = await startMfaSetup();
+      const qr = await QRCode.toDataURL(res.otpauthUrl, {
+        width: 180,
+        margin: 1,
+      });
+      setMfaSecret(res.secretCode);
+      setMfaQrDataUrl(qr);
+      setMfaCode("");
+      setMfaStep("setup");
+    } catch (err) {
+      setMfaError(
+        err instanceof Error ? err.message : "Could not start MFA setup.",
+      );
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleConfirmMfaSetup(e: FormEvent) {
+    e.preventDefault();
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const res = await verifyMfaSetup(mfaCode.trim());
+      setMfaEnabled(res.mfaEnabled);
+      setMfaStep("idle");
+      setMfaSecret("");
+      setMfaQrDataUrl("");
+      setMfaCode("");
+      setMfaSuccess(res.message);
+    } catch (err) {
+      setMfaError(
+        err instanceof Error ? err.message : "Could not verify code.",
+      );
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleDisableMfa(e: FormEvent) {
+    e.preventDefault();
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const res = await disableMfa({
+        currentPassword: mfaDisablePassword || undefined,
+        code: mfaCode.trim() || undefined,
+      });
+      setMfaEnabled(res.mfaEnabled);
+      setMfaStep("idle");
+      setMfaDisablePassword("");
+      setMfaCode("");
+      setMfaSuccess(res.message);
+    } catch (err) {
+      setMfaError(
+        err instanceof Error ? err.message : "Could not disable MFA.",
+      );
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleCopySecret() {
+    if (!mfaSecret) return;
+    try {
+      await navigator.clipboard.writeText(mfaSecret);
+      setCopiedSecret(true);
+      setTimeout(() => setCopiedSecret(false), 2000);
+    } catch {
+      // Clipboard unavailable
+    }
+  }
 
   const providers =
     user.providers && user.providers.length > 0
@@ -1101,7 +1208,215 @@ export function AccountSecurityDialog({
                   {provider === "password" ? "Email & Password" : provider}
                 </Badge>
               ))}
+              {mfaEnabled && (
+                <Badge
+                  variant="outline"
+                  className="border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
+                >
+                  <Smartphone className="size-3" />
+                  MFA Enabled
+                </Badge>
+              )}
             </div>
+          </div>
+
+          <div className="space-y-3 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <p className="text-xs font-medium">
+                  Two-factor authentication (TOTP)
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  Protect sign-ins with Google Authenticator, Authy, or
+                  1Password.
+                </p>
+              </div>
+              <Badge variant={mfaEnabled ? "secondary" : "outline"}>
+                {mfaEnabled ? "Enabled" : "Off"}
+              </Badge>
+            </div>
+
+            {mfaError && <FieldError>{mfaError}</FieldError>}
+            {mfaSuccess && (
+              <p className="text-xs text-emerald-600 dark:text-emerald-400">
+                {mfaSuccess}
+              </p>
+            )}
+
+            {mfaStep === "idle" && !mfaEnabled && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full"
+                disabled={mfaBusy}
+                onClick={() => void handleStartMfaSetup()}
+              >
+                {mfaBusy ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Smartphone className="size-3.5" />
+                )}
+                Enable authenticator app
+              </Button>
+            )}
+
+            {mfaStep === "idle" && mfaEnabled && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full"
+                onClick={() => {
+                  setMfaStep("disable");
+                  setMfaError(null);
+                  setMfaSuccess(null);
+                }}
+              >
+                Disable two-factor authentication
+              </Button>
+            )}
+
+            {mfaStep === "setup" && (
+              <form onSubmit={handleConfirmMfaSetup} className="space-y-3">
+                {mfaQrDataUrl && (
+                  <div className="flex flex-col items-center gap-2 rounded-lg bg-white p-3">
+                    {/* biome-ignore lint/performance/noImgElement: locally generated base64 QR data URL */}
+                    <img
+                      src={mfaQrDataUrl}
+                      alt="Authenticator QR code"
+                      className="size-40"
+                    />
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <p className="text-[11px] text-muted-foreground">
+                    Or enter this setup key manually:
+                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <code
+                      data-testid="mfa-secret-code"
+                      className="flex-1 truncate rounded bg-muted px-2 py-1 font-mono text-[11px]"
+                    >
+                      {mfaSecret}
+                    </code>
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label="Copy setup key"
+                      onClick={() => void handleCopySecret()}
+                    >
+                      {copiedSecret ? (
+                        <Check className="size-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="size-3.5" />
+                      )}
+                    </Button>
+                  </div>
+                </div>
+                <Field>
+                  <FieldLabel htmlFor="mfa-setup-code">
+                    6-digit verification code
+                  </FieldLabel>
+                  <Input
+                    id="mfa-setup-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="123456"
+                    value={mfaCode}
+                    onChange={(e) =>
+                      setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+                    }
+                    required
+                  />
+                </Field>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="flex-1"
+                    onClick={() => setMfaStep("idle")}
+                    disabled={mfaBusy}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="flex-1"
+                    disabled={mfaBusy || mfaCode.length !== 6}
+                  >
+                    {mfaBusy && <Loader2 className="animate-spin" />}
+                    Verify &amp; enable
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {mfaStep === "disable" && (
+              <form onSubmit={handleDisableMfa} className="space-y-2.5">
+                {user.hasPassword && (
+                  <Field>
+                    <FieldLabel htmlFor="mfa-disable-password">
+                      Current password
+                    </FieldLabel>
+                    <Input
+                      id="mfa-disable-password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={mfaDisablePassword}
+                      onChange={(e) => setMfaDisablePassword(e.target.value)}
+                      required
+                    />
+                  </Field>
+                )}
+                <Field>
+                  <FieldLabel htmlFor="mfa-disable-code">
+                    6-digit authenticator code{" "}
+                    <span className="font-normal text-muted-foreground">
+                      (optional)
+                    </span>
+                  </FieldLabel>
+                  <Input
+                    id="mfa-disable-code"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="123456"
+                    value={mfaCode}
+                    onChange={(e) =>
+                      setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+                    }
+                  />
+                </Field>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="flex-1"
+                    onClick={() => setMfaStep("idle")}
+                    disabled={mfaBusy}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="destructive"
+                    className="flex-1"
+                    disabled={mfaBusy}
+                  >
+                    {mfaBusy && <Loader2 className="animate-spin" />}
+                    Disable MFA
+                  </Button>
+                </div>
+              </form>
+            )}
           </div>
 
           {user.hasPassword ? (

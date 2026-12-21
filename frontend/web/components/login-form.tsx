@@ -33,6 +33,7 @@ import {
   registerWithPassword,
   requestPasswordReset,
   resendConfirmationCode,
+  verifyLoginMfa,
 } from "@/lib/api";
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -75,6 +76,8 @@ export function LoginForm({
   // Sign-in fields
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
+  const [mfaChallengeActive, setMfaChallengeActive] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
 
   // Sign-up fields
   const [signupName, setSignupName] = useState("");
@@ -138,6 +141,15 @@ export function LoginForm({
 
     try {
       const result = await loginWithPassword(loginEmail, loginPassword);
+      if (result.mfaRequired) {
+        setMfaChallengeActive(true);
+        setMfaCode("");
+        setInfoMessage(
+          result.message ||
+            "Enter the 6-digit code from your authenticator app.",
+        );
+        return;
+      }
       if (result.authenticated) {
         router.push("/drive");
         router.refresh();
@@ -150,6 +162,33 @@ export function LoginForm({
         setFormError(err.message);
       } else {
         setFormError("Could not sign in. Please try again.");
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  async function handleMfaVerify(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setFormError(null);
+    setInfoMessage(null);
+    setIsSubmitting(true);
+
+    try {
+      const result = await verifyLoginMfa(mfaCode.trim());
+      if (result.authenticated) {
+        router.push("/drive");
+        router.refresh();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "mfa_session_expired") {
+        setMfaChallengeActive(false);
+        setMfaCode("");
+        setFormError(err.message);
+      } else if (err instanceof Error) {
+        setFormError(err.message);
+      } else {
+        setFormError("Invalid authenticator code. Please try again.");
       }
     } finally {
       setIsSubmitting(false);
@@ -605,6 +644,75 @@ export function LoginForm({
                     Back to sign in
                   </Button>
                 </div>
+              </FieldGroup>
+            </form>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  if (mfaChallengeActive) {
+    return (
+      <div className={cn("flex flex-col gap-6", className)} {...props}>
+        <Card>
+          <CardHeader className="text-center">
+            <div className="mx-auto mb-2 flex size-10 items-center justify-center rounded-full bg-primary/10 text-primary">
+              <ShieldCheck className="size-5" />
+            </div>
+            <CardTitle className="text-xl">Two-factor verification</CardTitle>
+            <CardDescription>
+              Enter the 6-digit code from your authenticator app for{" "}
+              <span className="font-medium text-foreground">{loginEmail}</span>.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleMfaVerify}>
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="login-mfa-code">
+                    Authenticator code
+                  </FieldLabel>
+                  <Input
+                    id="login-mfa-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="123456"
+                    value={mfaCode}
+                    onChange={(e) =>
+                      setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+                    }
+                    autoFocus
+                    required
+                  />
+                </Field>
+                {formError && (
+                  <FieldError className="text-center">{formError}</FieldError>
+                )}
+                <Field>
+                  <Button
+                    type="submit"
+                    disabled={isSubmitting || mfaCode.length !== 6}
+                  >
+                    {isSubmitting && <Loader2 className="animate-spin" />}
+                    Verify &amp; sign in
+                  </Button>
+                </Field>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setMfaChallengeActive(false);
+                    setMfaCode("");
+                    setFormError(null);
+                    setInfoMessage(null);
+                  }}
+                >
+                  Back to sign in
+                </Button>
               </FieldGroup>
             </form>
           </CardContent>
