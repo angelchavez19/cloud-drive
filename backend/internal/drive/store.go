@@ -230,3 +230,74 @@ func (s *Store) AdjustQuota(ctx context.Context, userSub string, deltaBytes, del
 		"fileCount": awsclient.N(nextFiles),
 	}, "")
 }
+
+func sharePK(token string) string {
+	return "SHARE#" + token
+}
+
+func itemSharesGSI1PK(ownerSub, itemID string) string {
+	return "USER#" + ownerSub + "#SHARES#" + itemID
+}
+
+func (s *Store) PutShareLink(ctx context.Context, share ShareLink) error {
+	attrs := map[string]awsclient.AttrValue{
+		"PK":         awsclient.S(sharePK(share.Token)),
+		"SK":         awsclient.S("META"),
+		"GSI1PK":     awsclient.S(itemSharesGSI1PK(share.OwnerSub, share.ItemID)),
+		"GSI1SK":     awsclient.S(share.CreatedAt + "#" + share.Token),
+		"shareToken": awsclient.S(share.Token),
+		"ownerSub":   awsclient.S(share.OwnerSub),
+		"itemId":     awsclient.S(share.ItemID),
+		"createdAt":  awsclient.S(share.CreatedAt),
+	}
+	if share.ExpiresAt != "" {
+		attrs["expiresAt"] = awsclient.S(share.ExpiresAt)
+	}
+	return s.db.PutItem(ctx, attrs, "")
+}
+
+func (s *Store) GetShareLink(ctx context.Context, token string) (ShareLink, bool, error) {
+	raw, ok, err := s.db.GetItem(ctx, map[string]awsclient.AttrValue{
+		"PK": awsclient.S(sharePK(token)),
+		"SK": awsclient.S("META"),
+	})
+	if err != nil || !ok {
+		return ShareLink{}, ok, err
+	}
+	return attrsToShareLink(raw), true, nil
+}
+
+func (s *Store) ListShareLinksForItem(ctx context.Context, ownerSub, itemID string) ([]ShareLink, error) {
+	rows, err := s.db.Query(ctx, awsclient.QueryInput{
+		IndexName:              "GSI1",
+		KeyConditionExpression: "GSI1PK = :pk",
+		ExpressionAttributeValues: map[string]awsclient.AttrValue{
+			":pk": awsclient.S(itemSharesGSI1PK(ownerSub, itemID)),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	links := make([]ShareLink, 0, len(rows))
+	for _, row := range rows {
+		links = append(links, attrsToShareLink(row))
+	}
+	return links, nil
+}
+
+func (s *Store) DeleteShareLink(ctx context.Context, token string) error {
+	return s.db.DeleteItem(ctx, map[string]awsclient.AttrValue{
+		"PK": awsclient.S(sharePK(token)),
+		"SK": awsclient.S("META"),
+	})
+}
+
+func attrsToShareLink(attrs map[string]awsclient.AttrValue) ShareLink {
+	return ShareLink{
+		Token:     awsclient.GetS(attrs, "shareToken"),
+		OwnerSub:  awsclient.GetS(attrs, "ownerSub"),
+		ItemID:    awsclient.GetS(attrs, "itemId"),
+		CreatedAt: awsclient.GetS(attrs, "createdAt"),
+		ExpiresAt: awsclient.GetS(attrs, "expiresAt"),
+	}
+}

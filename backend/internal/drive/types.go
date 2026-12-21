@@ -30,6 +30,7 @@ var (
 	ErrNotAFile        = errors.New("item is not a file")
 	ErrNotInTrash      = errors.New("item is not in trash")
 	ErrStorageNotReady = errors.New("drive storage is not configured")
+	ErrShareNotFound   = errors.New("share link not found or expired")
 )
 
 type Item struct {
@@ -81,6 +82,31 @@ type DownloadURLResult struct {
 	URL       string `json:"url"`
 	ExpiresIn int    `json:"expiresIn"`
 	Item      Item   `json:"item"`
+}
+
+type ShareLink struct {
+	Token     string `json:"token"`
+	ItemID    string `json:"itemId"`
+	URL       string `json:"url"`
+	CreatedAt string `json:"createdAt"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+
+	OwnerSub string `json:"-"`
+}
+
+type PublicShareFile struct {
+	Token     string `json:"token"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mimeType,omitempty"`
+	Size      int64  `json:"size"`
+	UpdatedAt string `json:"updatedAt"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+}
+
+type PublicDownloadResult struct {
+	URL       string          `json:"url"`
+	ExpiresIn int             `json:"expiresIn"`
+	File      PublicShareFile `json:"file"`
 }
 
 func validateItemName(raw string) (string, error) {

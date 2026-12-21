@@ -43,7 +43,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, requireAuth func(http.Handl
 	mux.Handle("POST /api/files/{id}/complete", wrap(h.HandleCompleteUpload))
 	mux.Handle("GET /api/files/{id}/download-url", wrap(h.HandleDownloadURL))
 
+	mux.Handle("POST /api/items/{id}/share", wrap(h.HandleCreateShare))
+	mux.Handle("GET /api/items/{id}/shares", wrap(h.HandleListItemShares))
+	mux.Handle("DELETE /api/shares/{token}", wrap(h.HandleRevokeShare))
+
 	mux.Handle("GET /api/storage/quota", wrap(h.HandleQuota))
+
+	// Public share endpoints (no authentication required)
+	mux.HandleFunc("GET /api/public/shares/{token}", h.HandlePublicShareInfo)
+	mux.HandleFunc("GET /api/public/shares/{token}/download-url", h.HandlePublicShareDownloadURL)
 }
 
 func (h *Handler) HandleListItems(w http.ResponseWriter, r *http.Request) {
@@ -261,6 +269,96 @@ func (h *Handler) HandleQuota(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, quota)
 }
 
+func (h *Handler) HandleCreateShare(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, true)
+	if !ok {
+		return
+	}
+
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		ExpiresInHours int `json:"expiresInHours"`
+	}
+	if r.ContentLength > 0 {
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+	}
+
+	share, err := h.service.CreateShareLink(r.Context(), user.Sub, itemID, body.ExpiresInHours)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"share": share})
+}
+
+func (h *Handler) HandleListItemShares(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, false)
+	if !ok {
+		return
+	}
+
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	shares, err := h.service.ListItemShares(r.Context(), user.Sub, itemID)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"shares": shares})
+}
+
+func (h *Handler) HandleRevokeShare(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireReadyUser(w, r, true)
+	if !ok {
+		return
+	}
+
+	token := strings.TrimSpace(r.PathValue("token"))
+	if err := h.service.RevokeShareLink(r.Context(), user.Sub, token); err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
+}
+
+func (h *Handler) HandlePublicShareInfo(w http.ResponseWriter, r *http.Request) {
+	if !h.service.Ready() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"code":    "storage_not_configured",
+			"message": "Drive storage is not configured.",
+		})
+		return
+	}
+
+	token := strings.TrimSpace(r.PathValue("token"))
+	file, err := h.service.GetPublicShare(r.Context(), token)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"file": file})
+}
+
+func (h *Handler) HandlePublicShareDownloadURL(w http.ResponseWriter, r *http.Request) {
+	if !h.service.Ready() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"code":    "storage_not_configured",
+			"message": "Drive storage is not configured.",
+		})
+		return
+	}
+
+	token := strings.TrimSpace(r.PathValue("token"))
+	disposition := strings.TrimSpace(r.URL.Query().Get("disposition"))
+	res, err := h.service.GetPublicShareDownloadURL(r.Context(), token, disposition)
+	if err != nil {
+		h.writeDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (h *Handler) requireReadyUser(w http.ResponseWriter, r *http.Request, mutating bool) (*auth.User, bool) {
 	if mutating && !h.isTrustedOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{
@@ -301,7 +399,7 @@ func (h *Handler) isTrustedOrigin(r *http.Request) bool {
 
 func (h *Handler) writeDriveError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrNotFound), errors.Is(err, ErrInvalidParent):
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrInvalidParent), errors.Is(err, ErrShareNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]any{"code": "not_found", "message": err.Error()})
 	case errors.Is(err, ErrConflict):
 		writeJSON(w, http.StatusConflict, map[string]any{"code": "conflict", "message": err.Error()})

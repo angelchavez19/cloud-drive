@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -513,6 +514,7 @@ func (s *Service) DeleteItemPermanently(ctx context.Context, userSub, itemID str
 			if err := s.s3.DeleteObject(ctx, node.S3Key); err != nil {
 				return err
 			}
+			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
 			if node.Status != StatusPending {
 				freedBytes += node.Size
 				deletedFiles++
@@ -543,6 +545,7 @@ func (s *Service) EmptyTrash(ctx context.Context, userSub string) (int, error) {
 			if err := s.s3.DeleteObject(ctx, node.S3Key); err != nil {
 				return 0, err
 			}
+			s.deleteSharesForItemBestEffort(ctx, userSub, node.ID)
 			freedBytes += node.Size
 			deletedFiles++
 		}
@@ -736,4 +739,182 @@ func generateID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func generateShareToken() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func (s *Service) shareURL(token string) string {
+	return strings.TrimRight(s.cfg.FrontendURL, "/") + "/share/" + token
+}
+
+func (s *Service) isShareExpired(share ShareLink) bool {
+	if share.ExpiresAt == "" {
+		return false
+	}
+	exp, err := time.Parse(time.RFC3339, share.ExpiresAt)
+	if err != nil {
+		return false
+	}
+	return s.nowFunc().UTC().After(exp)
+}
+
+func (s *Service) CreateShareLink(ctx context.Context, userSub, itemID string, expiresInHours int) (ShareLink, error) {
+	item, ok, err := s.store.GetItem(ctx, userSub, itemID)
+	if err != nil {
+		return ShareLink{}, err
+	}
+	if !ok || item.Status != StatusActive {
+		return ShareLink{}, ErrNotFound
+	}
+	if item.Type != ItemTypeFile {
+		return ShareLink{}, ErrNotAFile
+	}
+	if expiresInHours < 0 || expiresInHours > 24*365 {
+		return ShareLink{}, fmt.Errorf("%w: expiresInHours must be between 0 and 8760", ErrInvalidInput)
+	}
+
+	token, err := generateShareToken()
+	if err != nil {
+		return ShareLink{}, err
+	}
+
+	now := s.nowFunc().UTC()
+	share := ShareLink{
+		Token:     token,
+		OwnerSub:  userSub,
+		ItemID:    item.ID,
+		URL:       s.shareURL(token),
+		CreatedAt: now.Format(time.RFC3339),
+	}
+	if expiresInHours > 0 {
+		share.ExpiresAt = now.Add(time.Duration(expiresInHours) * time.Hour).Format(time.RFC3339)
+	}
+
+	if err := s.store.PutShareLink(ctx, share); err != nil {
+		return ShareLink{}, err
+	}
+	return share, nil
+}
+
+func (s *Service) ListItemShares(ctx context.Context, userSub, itemID string) ([]ShareLink, error) {
+	item, ok, err := s.store.GetItem(ctx, userSub, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || item.Status != StatusActive {
+		return nil, ErrNotFound
+	}
+
+	all, err := s.store.ListShareLinksForItem(ctx, userSub, itemID)
+	if err != nil {
+		return nil, err
+	}
+
+	active := make([]ShareLink, 0, len(all))
+	for _, link := range all {
+		if s.isShareExpired(link) {
+			_ = s.store.DeleteShareLink(ctx, link.Token)
+			continue
+		}
+		link.URL = s.shareURL(link.Token)
+		active = append(active, link)
+	}
+	return active, nil
+}
+
+func (s *Service) RevokeShareLink(ctx context.Context, userSub, token string) error {
+	share, ok, err := s.store.GetShareLink(ctx, token)
+	if err != nil {
+		return err
+	}
+	if !ok || share.OwnerSub != userSub {
+		return ErrShareNotFound
+	}
+	return s.store.DeleteShareLink(ctx, token)
+}
+
+func (s *Service) GetPublicShare(ctx context.Context, token string) (PublicShareFile, error) {
+	share, item, err := s.resolveActiveShare(ctx, token)
+	if err != nil {
+		return PublicShareFile{}, err
+	}
+	return PublicShareFile{
+		Token:     share.Token,
+		Name:      item.Name,
+		MimeType:  item.MimeType,
+		Size:      item.Size,
+		UpdatedAt: item.UpdatedAt,
+		ExpiresAt: share.ExpiresAt,
+	}, nil
+}
+
+func (s *Service) GetPublicShareDownloadURL(ctx context.Context, token, disposition string) (PublicDownloadResult, error) {
+	share, item, err := s.resolveActiveShare(ctx, token)
+	if err != nil {
+		return PublicDownloadResult{}, err
+	}
+
+	mode := "attachment"
+	if strings.EqualFold(strings.TrimSpace(disposition), "inline") {
+		mode = "inline"
+	}
+	safeName := sanitizeDispositionFilename(item.Name)
+	contentDisp := fmt.Sprintf(`%s; filename="%s"`, mode, safeName)
+
+	presigned, err := s.s3.PresignGetObject(item.S3Key, contentDisp, item.MimeType, presignTTL)
+	if err != nil {
+		return PublicDownloadResult{}, err
+	}
+
+	return PublicDownloadResult{
+		URL:       presigned,
+		ExpiresIn: int(presignTTL.Seconds()),
+		File: PublicShareFile{
+			Token:     share.Token,
+			Name:      item.Name,
+			MimeType:  item.MimeType,
+			Size:      item.Size,
+			UpdatedAt: item.UpdatedAt,
+			ExpiresAt: share.ExpiresAt,
+		},
+	}, nil
+}
+
+func (s *Service) resolveActiveShare(ctx context.Context, token string) (ShareLink, Item, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ShareLink{}, Item{}, ErrShareNotFound
+	}
+	share, ok, err := s.store.GetShareLink(ctx, token)
+	if err != nil {
+		return ShareLink{}, Item{}, err
+	}
+	if !ok || s.isShareExpired(share) {
+		return ShareLink{}, Item{}, ErrShareNotFound
+	}
+
+	item, ok, err := s.store.GetItem(ctx, share.OwnerSub, share.ItemID)
+	if err != nil {
+		return ShareLink{}, Item{}, err
+	}
+	if !ok || item.Type != ItemTypeFile || item.Status != StatusActive {
+		return ShareLink{}, Item{}, ErrShareNotFound
+	}
+	return share, item, nil
+}
+
+func (s *Service) deleteSharesForItemBestEffort(ctx context.Context, userSub, itemID string) {
+	links, err := s.store.ListShareLinksForItem(ctx, userSub, itemID)
+	if err != nil {
+		return
+	}
+	for _, link := range links {
+		_ = s.store.DeleteShareLink(ctx, link.Token)
+	}
 }

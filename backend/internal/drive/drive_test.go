@@ -215,6 +215,87 @@ func TestUploadQuotaAndSizeLimitsEnforced(t *testing.T) {
 	}
 }
 
+func TestPublicShareLinkCreateAccessRevokeAndTrashInvalidation(t *testing.T) {
+	env := newMockDriveEnv(t, 1024*1024, 10*1024*1024)
+	defer env.Close()
+
+	// Upload a file as user-a
+	fileBytes := []byte("shared document contents")
+	initRec := env.doJSON("user-a", http.MethodPost, "/api/files/upload-url", map[string]any{
+		"parentId": RootFolderID,
+		"name":     "shared.txt",
+		"mimeType": "text/plain",
+		"size":     len(fileBytes),
+	})
+	var initResp UploadInitResult
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	putReq, _ := http.NewRequest(http.MethodPut, initResp.UploadURL, bytes.NewReader(fileBytes))
+	putReq.Header.Set("Content-Type", "text/plain")
+	resp, _ := env.server.Client().Do(putReq)
+	resp.Body.Close()
+	env.doJSON("user-a", http.MethodPost, "/api/files/"+initResp.Item.ID+"/complete", nil)
+
+	// Create share link (24 hours)
+	shareRec := env.doJSON("user-a", http.MethodPost, "/api/items/"+initResp.Item.ID+"/share", map[string]any{
+		"expiresInHours": 24,
+	})
+	if shareRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating share link, got %d: %s", shareRec.Code, shareRec.Body.String())
+	}
+	var shareResp struct {
+		Share ShareLink `json:"share"`
+	}
+	_ = json.Unmarshal(shareRec.Body.Bytes(), &shareResp)
+	token := shareResp.Share.Token
+	if token == "" || !strings.HasSuffix(shareResp.Share.URL, "/share/"+token) {
+		t.Fatalf("unexpected share link response: %+v", shareResp.Share)
+	}
+
+	// Anonymous public access works without X-Test-User header
+	pubReq := httptest.NewRequest(http.MethodGet, "/api/public/shares/"+token, nil)
+	pubRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(pubRec, pubReq)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on public share info, got %d: %s", pubRec.Code, pubRec.Body.String())
+	}
+	if strings.Contains(pubRec.Body.String(), "user-a") || strings.Contains(pubRec.Body.String(), "s3Key") {
+		t.Fatalf("public share leaked internal owner/s3 metadata: %s", pubRec.Body.String())
+	}
+
+	pubDLReq := httptest.NewRequest(http.MethodGet, "/api/public/shares/"+token+"/download-url?disposition=inline", nil)
+	pubDLRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(pubDLRec, pubDLReq)
+	if pubDLRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on public share download-url, got %d", pubDLRec.Code)
+	}
+
+	// User B cannot revoke User A's share link (404)
+	badRevoke := env.doJSON("user-b", http.MethodDelete, "/api/shares/"+token, nil)
+	if badRevoke.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when another user tries to revoke share, got %d", badRevoke.Code)
+	}
+
+	// Trashing the file immediately hides the public share
+	env.doJSON("user-a", http.MethodDelete, "/api/items/"+initResp.Item.ID, nil)
+	trashedPubRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(trashedPubRec, httptest.NewRequest(http.MethodGet, "/api/public/shares/"+token, nil))
+	if trashedPubRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for share of trashed file, got %d", trashedPubRec.Code)
+	}
+
+	// Restore file -> share works again, then revoke -> 404
+	env.doJSON("user-a", http.MethodPost, "/api/items/"+initResp.Item.ID+"/restore", nil)
+	revokeRec := env.doJSON("user-a", http.MethodDelete, "/api/shares/"+token, nil)
+	if revokeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 revoking share, got %d", revokeRec.Code)
+	}
+	afterRevokeRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(afterRevokeRec, httptest.NewRequest(http.MethodGet, "/api/public/shares/"+token, nil))
+	if afterRevokeRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after revoking share, got %d", afterRevokeRec.Code)
+	}
+}
+
 // --- In-Memory DynamoDB + S3 Mock Server ---
 
 type mockDriveEnv struct {
