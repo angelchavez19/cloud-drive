@@ -1228,7 +1228,7 @@ export function DriveWorkspace({
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
         >
-          <div className="flex shrink-0 flex-col gap-4 px-4 pt-4 pb-3 lg:px-6 lg:pt-6">
+          <div className="flex shrink-0 flex-col gap-4 px-4 pt-4 pb-1.5 lg:px-6 lg:pt-6">
             {/* Mobile Action Bar */}
             <div className="flex flex-wrap items-center gap-2 md:hidden">
               <Button
@@ -1566,7 +1566,7 @@ export function DriveWorkspace({
               <div
                 data-testid="drive-explorer-area"
                 onContextMenuCapture={handleExplorerContextMenuCapture}
-                className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 lg:px-6 lg:pb-6"
+                className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-2 pb-6 lg:px-6 lg:pb-8"
               >
                 {/* Explorer Body */}
                 {loading ? (
