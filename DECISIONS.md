@@ -202,3 +202,63 @@ CloudWatch Alarms alone do not notify operators unless attached to an action tar
    - Uploading a new version writes directly to the same `S3Key` (adjusting user quota by the byte delta); restoring an older version uses `CopyObjectVersion` to create a new latest version non-destructively while preserving full revision history. Permanent delete / empty trash purges every S3 version and delete marker via `DeleteAllObjectVersions`.
 3. **Full-Stack E2E in CI (`e2e-localstack`)**:
    - GitHub Actions runs a dedicated `e2e-localstack` job using `localstack/localstack:3.8` (`s3,dynamodb,sqs`), executing both the 11-suite live AWS API/S3/DynamoDB/SQS suite (`pnpm test:e2e:local`) and a real Chromium Playwright browser E2E suite (`pnpm test:e2e:browser`) covering registration, SSR session reload, folder creation, direct S3 upload, version upload/restore, folder sharing, password-protected public links, and logout.
+
+---
+
+## ADR-009: Asynchronous Share Notification Emails (`SQS + DLQ` with In-Memory Fallback & `wneessen/go-mail`)
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-21
+
+### Context
+When an owner shares a file or folder with a collaborator by email and opts in to notify them (`notify: true`), CloudDrive sends an invitation email containing the item name, access role, optional personal note, and a direct deep link (`/drive?view=shared&owner=...&folder=...` or `&item=...`).
+
+Two architectural questions had to be evaluated:
+1. **Email library**: Should SMTP delivery stay on Go's bare `net/smtp` stdlib or adopt a dedicated Nodemailer-style Go library (`github.com/wneessen/go-mail`)?
+2. **Asynchronous dispatch**: Sending an email over SMTP or SES typically takes **500 ms – 4 s** and can suffer transient network or provider failures. Blocking `POST /api/items/{id}/collaborators` degrades UX and couples authorization writes to external mail latency. Which asynchronous mechanism best fits CloudDrive?
+
+---
+
+### Decision 1: Use `github.com/wneessen/go-mail` for SMTP (Alongside Pure-Go SES v2)
+- While CloudDrive keeps AWS service calls on pure-Go SigV4 (ADR-003), SMTP + MIME + TLS negotiation has numerous real-world quirks (implicit TLS on port `465`, `STARTTLS` on port `587`, plain local servers like Mailpit on `1025`, UTF-8 header encoding, and `multipart/alternative` boundaries) that `net/smtp` handles poorly.
+- **`github.com/wneessen/go-mail`** is the modern, actively maintained Go equivalent of Node.js `nodemailer`:
+  - Native support for `STARTTLS` (`587`), implicit SSL/TLS (`465`), and configurable TLS policy (`SMTP_TLS_POLICY=auto|mandatory|opportunistic|none`).
+  - Safe MIME `multipart/alternative` (`text/plain` + `text/html`), `Reply-To`, context-aware timeouts, and zero manual MIME boundary assembly.
+- **Provider priority**:
+  1. **Amazon SES v2** (if `SES_FROM_EMAIL` is set) — zero SMTP credentials needed on ECS Fargate thanks to the native IAM Task Role (`ses:SendEmail` scoped to `ses:FromAddress`).
+  2. **SMTP via `wneessen/go-mail`** (if `SMTP_HOST` is set) — plug-and-play with Gmail App Passwords, Resend, Brevo, Postmark, or local Mailpit.
+  3. **Structured dev log fallback** (when neither is configured) — logs the invitation and deep link cleanly without failing local development.
+
+---
+
+### Decision 2: Dedicated Amazon SQS Queue (+ DLQ) with Bounded In-Memory Worker Pool Fallback
+
+| Criterion | A. Fire-and-forget `go func()` | B. Bounded In-Memory Worker Pool | C. Amazon SQS (+ DLQ) with In-Memory Fallback *(Chosen)* | D. Redis / Asynq / Outbox |
+| --- | --- | --- | --- | --- |
+| **API latency** | `< 20 ms` | `< 20 ms` | **`< 30 ms`** (`SQS.SendMessage` or instant local enqueue) | `< 20 ms` |
+| **Crash / deploy durability** | None (lost on restart/OOM) | Partial (graceful drain only; lost on `SIGKILL`) | **Full** (SQS persists jobs across ECS rolling deploys & crashes) | Full |
+| **Retry & failure visibility** | None | In-process only | **Excellent** (Visibility Timeout + **DLQ** + CloudWatch -> SNS alarm) | High (extra infra) |
+| **Idle AWS cost** | `$0` | `$0` | **`$0`** (SQS free tier covers 1M requests/month) | ~$15–$50/mo ElastiCache |
+| **Local dev / test ergonomics** | Simple | Simple | **Excellent** (SQS in LocalStack; automatic in-memory worker pool when `SQS_EMAIL_QUEUE_URL` is unset) | Requires Redis |
+| **Codebase consistency** | Poor | Fair | **100% aligned with ADR-004** (reuses `awsclient.SQSClient`, CDK SQS+DLQ+Alarm pattern) | Breaks no-Redis design |
+
+```mermaid
+flowchart LR
+  Owner["Owner clicks Share & send email"] -->|"POST /api/items/:id/collaborators"| API["Go API"]
+  API -->|"1. Persist grant"| DDB["Amazon DynamoDB"]
+  API -->|"2. Enqueue ShareEmail JSON"| Queue["SQS Email Queue (or In-Memory Pool)"]
+  API -->|"3. 201 Created (status: queued)"| Owner
+  Queue -->|"Long-poll worker"| Worker["Go Email Worker"]
+  Worker -->|"SES v2 or go-mail SMTP"| Provider["Amazon SES / SMTP"]
+  Queue -->|"After 3 failed receives"| DLQ["SQS Email DLQ -> CloudWatch Alarm -> SNS"]
+```
+
+### Key Implementation Rules
+1. **Grant first, notify async**: The collaborator permission is always written to DynamoDB before enqueueing the email. If enqueueing fails, the grant still succeeds (`201 Created`) and `notification.status = "failed"` is returned honestly to the UI.
+2. **Opt-in by default**: `notify` defaults to `false` so emails are only queued when the owner explicitly opts in.
+3. **Graceful shutdown & backpressure**: When running in in-memory fallback mode (no `SQS_EMAIL_QUEUE_URL`), the dispatcher uses a bounded buffered channel (preventing unbounded goroutine growth), retries transient delivery failures up to 3 times with short exponential backoff, and drains pending jobs during `server.Shutdown`.
+4. **Observability**: The SQS email queue (`cloud-drive-emails`) pairs with a Dead-Letter Queue (`cloud-drive-emails-dlq`, `maxReceiveCount: 3`) and a CloudWatch alarm (`EmailDLQDepthAlarm`) routed to `cloud-drive-alerts` (SNS).
+
+### Consequences
+- `POST /api/items/{id}/collaborators` responds immediately regardless of SMTP/SES latency.
+- Production AWS deployments get durable retries, DLQ isolation, and CloudWatch alerting at `$0` idle cost while preserving seamless local development via LocalStack SQS or the automatic in-memory fallback.
