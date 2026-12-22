@@ -9,7 +9,13 @@ import {
   Lock,
 } from "lucide-react";
 import Link from "next/link";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,6 +45,7 @@ export function PublicShareView({ token }: { token: string }) {
   );
   const [unlocking, setUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -121,9 +128,11 @@ export function PublicShareView({ token }: { token: string }) {
       setVerifiedPassword(password);
       setUnlocked(true);
     } catch (err) {
+      setPassword("");
       setUnlockError(
         err instanceof Error ? err.message : "Incorrect password.",
       );
+      requestAnimationFrame(() => passwordInputRef.current?.focus());
     } finally {
       setUnlocking(false);
     }
@@ -203,6 +212,7 @@ export function PublicShareView({ token }: { token: string }) {
             <Field>
               <FieldLabel htmlFor="unlock-share-password">Password</FieldLabel>
               <Input
+                ref={passwordInputRef}
                 id="unlock-share-password"
                 type="password"
                 placeholder="Enter share password"
