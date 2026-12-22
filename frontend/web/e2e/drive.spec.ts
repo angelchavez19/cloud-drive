@@ -125,6 +125,28 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     ).toBeVisible();
     await page.keyboard.press("Escape");
 
+    // 3d. Selecting via Gmail-style selector + clicking empty space deselects
+    await page.getByRole("button", { name: "Selection options" }).click();
+    await page.getByRole("menuitem", { name: /^All/ }).click();
+    await expect(page.getByText("2 selected")).toBeVisible();
+    await page.getByRole("button", { name: "Selection options" }).click();
+    await page.getByRole("menuitem", { name: /^Folders/ }).click();
+    await expect(page.getByText("1 selected")).toBeVisible();
+    await page
+      .getByRole("checkbox", { name: "Deselect all", exact: true })
+      .click();
+    await expect(page.getByText("1 selected")).not.toBeVisible();
+
+    await page.getByRole("checkbox", { name: "Select notes-v1.txt" }).click();
+    await expect(page.getByText("1 selected")).toBeVisible();
+    await explorerArea.click({
+      position: {
+        x: 40,
+        y: Math.max(40, Math.floor((explorerBox?.height ?? 300) - 40)),
+      },
+    });
+    await expect(page.getByText("1 selected")).not.toBeVisible();
+
     // 4. Open Version History, upload v2, and restore v1
     await page
       .getByRole("button", { name: "Actions for notes-v1.txt" })

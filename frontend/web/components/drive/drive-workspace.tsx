@@ -5,6 +5,7 @@ import {
   AlertCircle,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   ChevronRight,
   Clock,
   Download,
@@ -420,6 +421,44 @@ export function DriveWorkspace({
   useEffect(() => {
     void loadQuota();
   }, [loadQuota]);
+
+  // Clear selection when clicking outside interactive selection controls or pressing Escape.
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+
+    function handleDocumentClick(e: MouseEvent) {
+      if (e.button !== 0) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      if (
+        target.closest(
+          '[data-keep-selection="true"], [role="checkbox"], [role="dialog"], [role="menu"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
+        )
+      ) {
+        return;
+      }
+      setSelectedIds(new Set());
+    }
+
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape") return;
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="menu"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
+        )
+      ) {
+        return;
+      }
+      setSelectedIds(new Set());
+    }
+
+    document.addEventListener("click", handleDocumentClick);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("click", handleDocumentClick);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [selectedIds.size]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([loadItems(), loadQuota()]);
@@ -844,11 +883,42 @@ export function DriveWorkspace({
     });
   }
 
+  const folderCount = items.filter((i) => i.type === "FOLDER").length;
+  const fileCount = items.filter((i) => i.type === "FILE").length;
+  const allSelected = items.length > 0 && selectedIds.size === items.length;
+  const someSelected = selectedIds.size > 0 && selectedIds.size < items.length;
+  const masterCheckboxState: boolean | "indeterminate" = allSelected
+    ? true
+    : someSelected
+      ? "indeterminate"
+      : false;
+
   function toggleSelectAll() {
-    if (selectedIds.size === items.length) {
+    if (selectedIds.size > 0) {
       setSelectedIds(new Set());
     } else {
       setSelectedIds(new Set(items.map((i) => i.id)));
+    }
+  }
+
+  function selectByFilter(mode: "all" | "none" | "folders" | "files") {
+    switch (mode) {
+      case "all":
+        setSelectedIds(new Set(items.map((i) => i.id)));
+        break;
+      case "none":
+        setSelectedIds(new Set());
+        break;
+      case "folders":
+        setSelectedIds(
+          new Set(items.filter((i) => i.type === "FOLDER").map((i) => i.id)),
+        );
+        break;
+      case "files":
+        setSelectedIds(
+          new Set(items.filter((i) => i.type === "FILE").map((i) => i.id)),
+        );
+        break;
     }
   }
 
@@ -1331,9 +1401,78 @@ export function DriveWorkspace({
                 )}
               </nav>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {!(navView === "shared" && !debouncedSearch) &&
+                  items.length > 0 && (
+                    <div
+                      data-keep-selection="true"
+                      className="inline-flex items-center rounded-lg border bg-background p-0.5"
+                    >
+                      <div className="flex items-center px-1.5 py-1">
+                        <Checkbox
+                          checked={masterCheckboxState}
+                          onCheckedChange={toggleSelectAll}
+                          aria-label={
+                            selectedIds.size > 0 ? "Deselect all" : "Select all"
+                          }
+                          className="after:-inset-1"
+                        />
+                      </div>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            data-keep-selection="true"
+                            aria-label="Selection options"
+                            className="flex h-6 w-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          >
+                            <ChevronDown className="size-3.5" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="w-40">
+                          <DropdownMenuItem
+                            onSelect={() => selectByFilter("all")}
+                          >
+                            All
+                            <span className="ml-auto text-xs text-muted-foreground">
+                              {items.length}
+                            </span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={selectedIds.size === 0}
+                            onSelect={() => selectByFilter("none")}
+                          >
+                            None
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            disabled={folderCount === 0}
+                            onSelect={() => selectByFilter("folders")}
+                          >
+                            Folders
+                            <span className="ml-auto text-xs text-muted-foreground">
+                              {folderCount}
+                            </span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={fileCount === 0}
+                            onSelect={() => selectByFilter("files")}
+                          >
+                            Files
+                            <span className="ml-auto text-xs text-muted-foreground">
+                              {fileCount}
+                            </span>
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  )}
+
                 {selectedIds.size > 0 && (
-                  <div className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1 text-xs">
+                  <div
+                    data-keep-selection="true"
+                    className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1 text-xs"
+                  >
                     <span className="font-medium">
                       {selectedIds.size} selected
                     </span>
@@ -1650,12 +1789,13 @@ export function DriveWorkspace({
                         <TableRow>
                           <TableHead className="w-10">
                             <Checkbox
-                              checked={
-                                items.length > 0 &&
-                                selectedIds.size === items.length
-                              }
+                              checked={masterCheckboxState}
                               onCheckedChange={toggleSelectAll}
-                              aria-label="Select all"
+                              aria-label={
+                                selectedIds.size > 0
+                                  ? "Deselect all items"
+                                  : "Select all items"
+                              }
                             />
                           </TableHead>
                           <TableHead>Name</TableHead>
@@ -2447,6 +2587,7 @@ function ItemActionsMenu({
           type="button"
           variant="ghost"
           size="icon-sm"
+          data-keep-selection="true"
           aria-label={`Actions for ${item.name}`}
         >
           <MoreVertical className="size-4" />
