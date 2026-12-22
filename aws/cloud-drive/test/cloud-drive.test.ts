@@ -196,7 +196,19 @@ describe('CloudDriveStack Cognito Auth', () => {
       },
     });
 
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 3);
+    template.hasResourceProperties('AWS::SQS::Queue', {
+      QueueName: 'cloud-drive-emails-dlq',
+    });
+
+    template.hasResourceProperties('AWS::SQS::Queue', {
+      QueueName: 'cloud-drive-emails',
+      VisibilityTimeout: 60,
+      RedrivePolicy: Match.objectLike({
+        maxReceiveCount: 3,
+      }),
+    });
+
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 4);
   });
 
   test('deploys ECS Fargate backend and frontend with HTTPS, native IAM Task Role, and ALB alarm', () => {
@@ -258,8 +270,8 @@ describe('CloudDriveStack Cognito Auth', () => {
       },
     });
 
-    // 3 core alarms + 1 ALB 5xx alarm, all wired to SNS alerts topic
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 4);
+    // 4 core alarms + 1 ALB 5xx alarm, all wired to SNS alerts topic
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 5);
     template.hasResourceProperties('AWS::SNS::Topic', {
       TopicName: 'cloud-drive-alerts',
     });
@@ -310,7 +322,7 @@ describe('CloudDriveStack Cognito Auth', () => {
     });
 
     const alarms = template.findResources('AWS::CloudWatch::Alarm');
-    expect(Object.keys(alarms)).toHaveLength(4);
+    expect(Object.keys(alarms)).toHaveLength(5);
     for (const alarmDef of Object.values(alarms)) {
       const props = alarmDef.Properties as {
         AlarmActions?: unknown[];

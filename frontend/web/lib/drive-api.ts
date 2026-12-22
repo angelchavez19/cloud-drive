@@ -107,7 +107,7 @@ export interface CollaboratorGrant {
 
 export interface ShareNotificationResult {
   requested: boolean;
-  status: "not_requested" | "sent" | "simulated" | "failed";
+  status: "not_requested" | "queued" | "sent" | "simulated" | "failed";
   provider?: string;
   shareUrl?: string;
   detail?: string;

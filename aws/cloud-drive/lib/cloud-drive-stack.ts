@@ -116,6 +116,8 @@ export class CloudDriveStack extends cdk.Stack {
   public readonly itemsTable: dynamodb.TableV2;
   public readonly thumbnailDeadLetterQueue: sqs.Queue;
   public readonly thumbnailQueue: sqs.Queue;
+  public readonly emailDeadLetterQueue: sqs.Queue;
+  public readonly emailQueue: sqs.Queue;
   public readonly alertsTopic: sns.Topic;
   public readonly backendService?: ecsPatterns.ApplicationLoadBalancedFargateService;
   public readonly frontendService?: ecsPatterns.ApplicationLoadBalancedFargateService;
@@ -500,6 +502,38 @@ export class CloudDriveStack extends cdk.Stack {
       description: 'SQS queue ARN for asynchronous thumbnail generation',
     });
 
+    this.emailDeadLetterQueue = new sqs.Queue(this, 'CloudDriveEmailDLQ', {
+      queueName: 'cloud-drive-emails-dlq',
+      retentionPeriod: cdk.Duration.days(14),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    this.emailQueue = new sqs.Queue(this, 'CloudDriveEmailQueue', {
+      queueName: 'cloud-drive-emails',
+      visibilityTimeout: cdk.Duration.seconds(60),
+      retentionPeriod: cdk.Duration.days(4),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      deadLetterQueue: {
+        queue: this.emailDeadLetterQueue,
+        maxReceiveCount: 3,
+      },
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    new cdk.CfnOutput(this, 'EmailQueueUrl', {
+      value: this.emailQueue.queueUrl,
+      description:
+        'SQS queue URL for asynchronous share notification emails (SQS_EMAIL_QUEUE_URL)',
+    });
+
+    new cdk.CfnOutput(this, 'EmailQueueArn', {
+      value: this.emailQueue.queueArn,
+      description: 'SQS queue ARN for asynchronous share notification emails',
+    });
+
     // SNS topic for CloudWatch alarm notifications (email / HTTPS webhook / AWS Chatbot)
     this.alertsTopic = new sns.Topic(this, 'CloudDriveAlertsTopic', {
       topicName: 'cloud-drive-alerts',
@@ -556,6 +590,21 @@ export class CloudDriveStack extends cdk.Stack {
     });
     dlqAlarm.addAlarmAction(snsAlarmAction);
     dlqAlarm.addOkAction(snsAlarmAction);
+
+    const emailDlqAlarm = new cloudwatch.Alarm(this, 'EmailDLQDepthAlarm', {
+      alarmDescription:
+        'Triggers when one or more failed share email jobs land in the SQS Email Dead-Letter Queue.',
+      metric:
+        this.emailDeadLetterQueue.metricApproximateNumberOfMessagesVisible({
+          period: cdk.Duration.minutes(5),
+          statistic: 'Maximum',
+        }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    emailDlqAlarm.addAlarmAction(snsAlarmAction);
+    emailDlqAlarm.addOkAction(snsAlarmAction);
 
     const preSignUpAlarm = new cloudwatch.Alarm(this, 'PreSignUpLambdaErrorsAlarm', {
       alarmDescription:
@@ -678,6 +727,7 @@ export class CloudDriveStack extends cdk.Stack {
                 S3_BUCKET_NAME: this.filesBucket.bucketName,
                 DYNAMODB_TABLE_NAME: this.itemsTable.tableName,
                 SQS_THUMBNAIL_QUEUE_URL: this.thumbnailQueue.queueUrl,
+                SQS_EMAIL_QUEUE_URL: this.emailQueue.queueUrl,
                 ...(sesFromEmail ? { SES_FROM_EMAIL: sesFromEmail } : {}),
               },
             },
@@ -695,6 +745,8 @@ export class CloudDriveStack extends cdk.Stack {
       this.filesBucket.grantReadWrite(taskRole);
       this.itemsTable.grantReadWriteData(taskRole);
       this.thumbnailQueue.grantConsumeMessages(taskRole);
+      this.emailQueue.grantSendMessages(taskRole);
+      this.emailQueue.grantConsumeMessages(taskRole);
       taskRole.addToPrincipalPolicy(
         new iam.PolicyStatement({
           actions: [

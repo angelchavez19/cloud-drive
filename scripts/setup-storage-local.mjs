@@ -9,6 +9,8 @@ const DEFAULT_BUCKET = "cloud-drive-files-local";
 const DEFAULT_TABLE = "cloud-drive-items";
 const DEFAULT_THUMBNAIL_QUEUE = "cloud-drive-thumbnails";
 const DEFAULT_THUMBNAIL_DLQ = "cloud-drive-thumbnails-dlq";
+const DEFAULT_EMAIL_QUEUE = "cloud-drive-emails";
+const DEFAULT_EMAIL_DLQ = "cloud-drive-emails-dlq";
 
 function awsCli(service, args, region) {
   const output = execFileSync(
@@ -251,6 +253,42 @@ export async function setupStorageLocal() {
   );
   console.log(`[storage:local] Wired S3 (users/) -> SQS queue: ${queueUrl}`);
 
+  // 5. Ensure SQS email notification queue + DLQ exist
+  const emailDlqResp = awsCli(
+    "sqs",
+    ["create-queue", "--queue-name", DEFAULT_EMAIL_DLQ],
+    region,
+  );
+  const emailDlqAttrs = awsCli(
+    "sqs",
+    [
+      "get-queue-attributes",
+      "--queue-url",
+      emailDlqResp.QueueUrl,
+      "--attribute-names",
+      "QueueArn",
+    ],
+    region,
+  );
+  const emailQueueResp = awsCli(
+    "sqs",
+    [
+      "create-queue",
+      "--queue-name",
+      DEFAULT_EMAIL_QUEUE,
+      "--attributes",
+      JSON.stringify({
+        VisibilityTimeout: "60",
+        RedrivePolicy: JSON.stringify({
+          deadLetterTargetArn: emailDlqAttrs.Attributes.QueueArn,
+          maxReceiveCount: "3",
+        }),
+      }),
+    ],
+    region,
+  );
+  const emailQueueUrl = emailQueueResp.QueueUrl;
+
   const backendEnvPath = resolve(ROOT_DIR, "backend/.env");
   upsertEnvFile(backendEnvPath, {
     S3_BUCKET_NAME: bucketName,
@@ -260,6 +298,7 @@ export async function setupStorageLocal() {
     DYNAMODB_TABLE_NAME: tableName,
     DYNAMODB_ENDPOINT: LOCALSTACK_ENDPOINT,
     SQS_THUMBNAIL_QUEUE_URL: queueUrl,
+    SQS_EMAIL_QUEUE_URL: emailQueueUrl,
   });
 
   console.log(

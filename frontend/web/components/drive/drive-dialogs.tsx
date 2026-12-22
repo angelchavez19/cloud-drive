@@ -662,7 +662,12 @@ export function ShareDialog({
 
       const notif = res.notification;
       if (notif?.requested) {
-        if (notif.status === "sent") {
+        if (notif.status === "queued") {
+          setInviteNotice({
+            tone: "success",
+            text: `Shared with ${res.collaborator.email}. Email notification queued for delivery.`,
+          });
+        } else if (notif.status === "sent") {
           setInviteNotice({
             tone: "success",
             text: `Shared with ${res.collaborator.email} and sent an email notification.`,
