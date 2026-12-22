@@ -213,6 +213,7 @@ describe('CloudDriveStack Cognito Auth', () => {
       frontendDomainName: 'drive.clouddrive.example.com',
       hostedZoneId: 'Z1234567890ABC',
       hostedZoneName: 'clouddrive.example.com',
+      sesFromEmail: 'no-reply@clouddrive.example.com',
     });
 
     const template = Template.fromStack(stack);
@@ -227,12 +228,13 @@ describe('CloudDriveStack Cognito Auth', () => {
               Value: 'https://drive.clouddrive.example.com',
             },
             { Name: 'COOKIE_SECURE', Value: 'true' },
+            { Name: 'SES_FROM_EMAIL', Value: 'no-reply@clouddrive.example.com' },
           ]),
         }),
       ]),
     });
 
-    // Verify native IAM Task Role receives Cognito, S3, DynamoDB, and SQS grants
+    // Verify native IAM Task Role receives Cognito, S3, DynamoDB, SQS, and scoped SES grants
     template.hasResourceProperties('AWS::IAM::Policy', {
       PolicyDocument: {
         Statement: Match.arrayWith([
@@ -242,6 +244,15 @@ describe('CloudDriveStack Cognito Auth', () => {
               'cognito-idp:AdminLinkProviderForUser',
             ]),
             Effect: 'Allow',
+          }),
+          Match.objectLike({
+            Action: 'ses:SendEmail',
+            Effect: 'Allow',
+            Condition: {
+              StringEquals: {
+                'ses:FromAddress': 'no-reply@clouddrive.example.com',
+              },
+            },
           }),
         ]),
       },

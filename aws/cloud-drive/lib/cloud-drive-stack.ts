@@ -97,6 +97,10 @@ export interface CloudDriveStackProps extends cdk.StackProps {
    */
   readonly alarmWebhookUrl?: string;
   /**
+   * Optional verified Amazon SES sender email for share invitation emails (SES_FROM_EMAIL).
+   */
+  readonly sesFromEmail?: string;
+  /**
    * When true, retains Cognito UserPool, S3 bucket, and DynamoDB table on stack deletion
    * and enables DynamoDB Point-in-Time Recovery (recommended for production).
    */
@@ -132,6 +136,9 @@ export class CloudDriveStack extends cdk.Stack {
 
     const certArn =
       (props.certificateArn ?? process.env.ACM_CERTIFICATE_ARN ?? '').trim() ||
+      undefined;
+    const sesFromEmail =
+      (props.sesFromEmail ?? process.env.SES_FROM_EMAIL ?? '').trim() ||
       undefined;
     const zoneId =
       (props.hostedZoneId ?? process.env.HOSTED_ZONE_ID ?? '').trim() ||
@@ -671,6 +678,7 @@ export class CloudDriveStack extends cdk.Stack {
                 S3_BUCKET_NAME: this.filesBucket.bucketName,
                 DYNAMODB_TABLE_NAME: this.itemsTable.tableName,
                 SQS_THUMBNAIL_QUEUE_URL: this.thumbnailQueue.queueUrl,
+                ...(sesFromEmail ? { SES_FROM_EMAIL: sesFromEmail } : {}),
               },
             },
           },
@@ -701,6 +709,19 @@ export class CloudDriveStack extends cdk.Stack {
           resources: [this.userPool.userPoolArn],
         }),
       );
+      if (sesFromEmail) {
+        taskRole.addToPrincipalPolicy(
+          new iam.PolicyStatement({
+            actions: ['ses:SendEmail'],
+            resources: ['*'],
+            conditions: {
+              StringEquals: {
+                'ses:FromAddress': sesFromEmail,
+              },
+            },
+          }),
+        );
+      }
 
       const alb5xxAlarm = new cloudwatch.Alarm(this, 'BackendAlb5xxAlarm', {
         alarmDescription:
