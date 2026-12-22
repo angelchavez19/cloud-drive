@@ -144,28 +144,25 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page).toHaveURL(/\/drive/);
 
-    // Open Account security -> Enable authenticator app
+    // Open Account security page (/security) -> Enable authenticator app
     await page.locator("header").getByRole("button").last().click();
     await page.getByRole("menuitem", { name: "Account security" }).click();
-    const secDialog = page.getByRole("dialog");
-    await secDialog
+    await expect(page).toHaveURL(/\/security/);
+    await page
       .getByRole("button", { name: "Enable authenticator app" })
       .click();
 
-    await expect(secDialog.getByAltText("Authenticator QR code")).toBeVisible();
+    await expect(page.getByAltText("Authenticator QR code")).toBeVisible();
     const secret =
-      (await secDialog.getByTestId("mfa-secret-code").textContent())?.trim() ||
-      "";
+      (await page.getByTestId("mfa-secret-code").textContent())?.trim() || "";
     expect(secret.length).toBeGreaterThanOrEqual(16);
 
     // Compute live RFC 6238 6-digit TOTP code and activate MFA
-    await secDialog.locator("#mfa-setup-code").fill(generateTotp(secret));
-    await secDialog.getByRole("button", { name: "Verify & enable" }).click();
-    await expect(secDialog.getByText("MFA Enabled")).toBeVisible();
-    await page.keyboard.press("Escape");
+    await page.locator("#mfa-setup-code").fill(generateTotp(secret));
+    await page.getByRole("button", { name: "Verify & enable" }).click();
+    await expect(page.getByText("MFA Enabled")).toBeVisible();
 
-    // Sign out
-    await page.locator("header").getByRole("button").last().click();
+    // Sign out from /security header
     await page.getByRole("button", { name: "Sign out" }).click();
     await expect(page).toHaveURL(/\/$/);
 
@@ -188,18 +185,21 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await page.getByRole("button", { name: "Verify & sign in" }).click();
     await expect(page).toHaveURL(/\/drive/);
 
-    // Disable MFA from Account security
+    // Disable MFA from /security page and return to Drive
     await page.locator("header").getByRole("button").last().click();
     await page.getByRole("menuitem", { name: "Account security" }).click();
-    const disableDialog = page.getByRole("dialog");
-    await disableDialog
+    await expect(page).toHaveURL(/\/security/);
+    await page
       .getByRole("button", { name: "Disable two-factor authentication" })
       .click();
-    await disableDialog.locator("#mfa-disable-password").fill(password);
-    await disableDialog.getByRole("button", { name: "Disable MFA" }).click();
+    await page.locator("#mfa-disable-password").fill(password);
+    await page.getByRole("button", { name: "Disable MFA" }).click();
     await expect(
-      disableDialog.getByText(/two-factor authentication has been disabled/i),
+      page.getByText(/two-factor authentication has been disabled/i),
     ).toBeVisible();
+
+    await page.getByRole("link", { name: "Back to Drive" }).click();
+    await expect(page).toHaveURL(/\/drive/);
   });
 
   test("collaborator browses shared folder with scoped breadcrumbs in Shared with me", async ({

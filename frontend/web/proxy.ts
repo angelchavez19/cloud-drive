@@ -106,5 +106,5 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/drive/:path*", "/set-password/:path*"],
+  matcher: ["/drive/:path*", "/security/:path*", "/set-password/:path*"],
 };

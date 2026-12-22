@@ -37,6 +37,7 @@ import {
   X,
 } from "lucide-react";
 import Image from "next/image";
+import Link from "next/link";
 import {
   type ChangeEvent,
   type DragEvent,
@@ -46,7 +47,6 @@ import {
   useState,
 } from "react";
 import {
-  AccountSecurityDialog,
   ConfirmDeleteDialog,
   MoveDialog,
   NewFolderDialog,
@@ -236,7 +236,6 @@ export function DriveWorkspace({
   const [previewSharedOwner, setPreviewSharedOwner] = useState<string | null>(
     null,
   );
-  const [securityOpen, setSecurityOpen] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState<{
     title: string;
     description: string;
@@ -741,9 +740,11 @@ export function DriveWorkspace({
                 </div>
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => setSecurityOpen(true)}>
-                <ShieldCheck />
-                Account security
+              <DropdownMenuItem asChild>
+                <Link href="/security">
+                  <ShieldCheck />
+                  Account security
+                </Link>
               </DropdownMenuItem>
               {!user.hasPassword && (
                 <DropdownMenuItem asChild>
@@ -873,14 +874,15 @@ export function DriveWorkspace({
 
             {!user.hasPassword && (
               <Button
-                type="button"
+                asChild
                 variant="outline"
                 size="sm"
                 className="w-full justify-start text-xs"
-                onClick={() => setSecurityOpen(true)}
               >
-                <KeyRound className="size-3.5" />
-                Add a password
+                <Link href="/security">
+                  <KeyRound className="size-3.5" />
+                  Add a password
+                </Link>
               </Button>
             )}
           </div>
@@ -1600,12 +1602,6 @@ export function DriveWorkspace({
           if (!open) setVersionTarget(null);
         }}
         onUpdated={refreshAll}
-      />
-
-      <AccountSecurityDialog
-        open={securityOpen}
-        onOpenChange={setSecurityOpen}
-        user={user}
       />
 
       {deleteDialog && (
