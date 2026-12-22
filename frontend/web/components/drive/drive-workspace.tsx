@@ -280,6 +280,7 @@ export function DriveWorkspace({
 
   // Multi-select
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const lastSelectedIdRef = useRef<string | null>(null);
 
   // Dialog states
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -432,7 +433,7 @@ export function DriveWorkspace({
       if (!target) return;
       if (
         target.closest(
-          '[data-keep-selection="true"], [role="checkbox"], [role="dialog"], [role="menu"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
+          '[data-keep-selection="true"], [data-context-item-id], [role="checkbox"], [role="dialog"], [role="menu"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
         )
       ) {
         return;
@@ -872,6 +873,7 @@ export function DriveWorkspace({
   }
 
   function toggleSelect(id: string) {
+    lastSelectedIdRef.current = id;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
@@ -881,6 +883,51 @@ export function DriveWorkspace({
       }
       return next;
     });
+  }
+
+  function isInteractiveItemChild(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest('button, [role="checkbox"], a, input, [role="menu"]'),
+    );
+  }
+
+  function handleItemSurfaceClick(e: ReactMouseEvent, item: DriveItem) {
+    if (isInteractiveItemChild(e.target)) return;
+
+    if (e.shiftKey && lastSelectedIdRef.current) {
+      const startIdx = items.findIndex(
+        (it) => it.id === lastSelectedIdRef.current,
+      );
+      const endIdx = items.findIndex((it) => it.id === item.id);
+      if (startIdx !== -1 && endIdx !== -1) {
+        const [from, to] =
+          startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+        const rangeIds = items.slice(from, to + 1).map((it) => it.id);
+        setSelectedIds((prev) => {
+          const next =
+            e.metaKey || e.ctrlKey ? new Set(prev) : new Set<string>();
+          for (const id of rangeIds) {
+            next.add(id);
+          }
+          return next;
+        });
+        return;
+      }
+    }
+
+    if (e.metaKey || e.ctrlKey) {
+      toggleSelect(item.id);
+      return;
+    }
+
+    lastSelectedIdRef.current = item.id;
+    setSelectedIds(new Set([item.id]));
+  }
+
+  function handleItemSurfaceDoubleClick(e: ReactMouseEvent, item: DriveItem) {
+    if (isInteractiveItemChild(e.target)) return;
+    handleOpenItem(item);
   }
 
   const folderCount = items.filter((i) => i.type === "FOLDER").length;
@@ -1829,6 +1876,10 @@ export function DriveWorkspace({
                               key={item.id}
                               data-context-item-id={item.id}
                               draggable={navView !== "trash"}
+                              onClick={(e) => handleItemSurfaceClick(e, item)}
+                              onDoubleClick={(e) =>
+                                handleItemSurfaceDoubleClick(e, item)
+                              }
                               onDragStart={(e) => handleItemDragStart(e, item)}
                               onDragEnd={handleItemDragEnd}
                               onDragOver={(e) => {
@@ -1856,6 +1907,7 @@ export function DriveWorkspace({
                                   : undefined
                               }
                               className={cn(
+                                "select-none",
                                 navView !== "trash" &&
                                   "cursor-grab active:cursor-grabbing",
                                 isItemDragging && "opacity-50",
@@ -1934,10 +1986,15 @@ export function DriveWorkspace({
                           (contextMenuTarget.kind === "multi" &&
                             selectedIds.has(item.id)));
                       return (
+                        // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard users select via Checkbox and open via the preview button inside the card
                         <li
                           key={item.id}
                           data-context-item-id={item.id}
                           draggable={navView !== "trash"}
+                          onClick={(e) => handleItemSurfaceClick(e, item)}
+                          onDoubleClick={(e) =>
+                            handleItemSurfaceDoubleClick(e, item)
+                          }
                           onDragStart={(e) => handleItemDragStart(e, item)}
                           onDragEnd={handleItemDragEnd}
                           onDragOver={(e) => {
@@ -1960,7 +2017,7 @@ export function DriveWorkspace({
                             }
                           }}
                           className={cn(
-                            "group flex flex-col justify-between gap-3 rounded-xl border bg-background p-3 transition-colors hover:border-primary/40",
+                            "group flex select-none flex-col justify-between gap-2.5 rounded-xl border bg-background p-3 transition-colors hover:border-primary/40",
                             navView !== "trash" &&
                               "cursor-grab active:cursor-grabbing",
                             selectedIds.has(item.id) &&
@@ -1999,52 +2056,58 @@ export function DriveWorkspace({
                           <button
                             type="button"
                             onClick={() => handleOpenItem(item)}
-                            className="flex flex-col items-start gap-2.5 text-left"
+                            aria-label={
+                              isFolder
+                                ? `Open ${item.name}`
+                                : `Preview ${item.name}`
+                            }
+                            className="group/preview relative flex aspect-[4/3] w-full cursor-pointer items-center justify-center overflow-hidden rounded-lg bg-muted/50 transition-colors hover:bg-muted/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                           >
-                            <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-lg bg-muted/50">
-                              {item.type === "FILE" &&
-                              item.thumbnailUrl &&
-                              !failedThumbIds.has(item.id) ? (
-                                // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
-                                <img
-                                  src={item.thumbnailUrl}
-                                  alt={item.name}
-                                  draggable={false}
-                                  loading="lazy"
-                                  onError={() =>
-                                    setFailedThumbIds((prev) => {
-                                      const next = new Set(prev);
-                                      next.add(item.id);
-                                      return next;
-                                    })
-                                  }
-                                  className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                            {item.type === "FILE" &&
+                            item.thumbnailUrl &&
+                            !failedThumbIds.has(item.id) ? (
+                              // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
+                              <img
+                                src={item.thumbnailUrl}
+                                alt={item.name}
+                                draggable={false}
+                                loading="lazy"
+                                onError={() =>
+                                  setFailedThumbIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(item.id);
+                                    return next;
+                                  })
+                                }
+                                className="h-full w-full object-cover transition-transform duration-200 group-hover/preview:scale-[1.03]"
+                              />
+                            ) : (
+                              <>
+                                <ItemIcon
+                                  item={item}
+                                  className="size-10 transition-transform duration-200 group-hover/preview:scale-105"
                                 />
-                              ) : (
-                                <>
-                                  <ItemIcon item={item} className="size-10" />
-                                  {item.thumbnailStatus === "PENDING" && (
-                                    <span
-                                      title="Generating thumbnail"
-                                      className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
-                                    >
-                                      <Loader2 className="size-3 animate-spin" />
-                                    </span>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                            <div className="w-full space-y-0.5">
-                              <p className="truncate text-sm font-medium">
-                                {item.name}
-                              </p>
-                              <p className="text-xs text-muted-foreground">
-                                {item.type === "FOLDER"
-                                  ? "Folder"
-                                  : formatBytes(item.size)}
-                              </p>
-                            </div>
+                                {item.thumbnailStatus === "PENDING" && (
+                                  <span
+                                    title="Generating thumbnail"
+                                    className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
+                                  >
+                                    <Loader2 className="size-3 animate-spin" />
+                                  </span>
+                                )}
+                              </>
+                            )}
                           </button>
+                          <div className="w-full space-y-0.5">
+                            <p className="truncate text-sm font-medium">
+                              {item.name}
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                              {item.type === "FOLDER"
+                                ? "Folder"
+                                : formatBytes(item.size)}
+                            </p>
+                          </div>
                         </li>
                       );
                     })}
