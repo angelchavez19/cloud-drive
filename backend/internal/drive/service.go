@@ -14,6 +14,7 @@ import (
 
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
+	"cloud-drive/backend/internal/notify"
 )
 
 const (
@@ -27,6 +28,7 @@ type Service struct {
 	s3                *awsclient.S3Client
 	nowFunc           func() time.Time
 	thumbnailEligible func(mimeType, fileName string) bool
+	shareMailer       notify.ShareMailer
 }
 
 func NewService(cfg config.Config, store *Store, s3 *awsclient.S3Client) *Service {
@@ -40,6 +42,10 @@ func NewService(cfg config.Config, store *Store, s3 *awsclient.S3Client) *Servic
 
 func (s *Service) SetThumbnailEligibility(fn func(mimeType, fileName string) bool) {
 	s.thumbnailEligible = fn
+}
+
+func (s *Service) SetShareMailer(mailer notify.ShareMailer) {
+	s.shareMailer = mailer
 }
 
 func (s *Service) initialThumbnailStatus(mimeType, fileName string, size int64) string {

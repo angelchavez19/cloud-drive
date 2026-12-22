@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"cloud-drive/backend/internal/auth"
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
+	"cloud-drive/backend/internal/notify"
 )
 
 func TestDriveEndToEndUploadFolderMoveTrashRestoreAndQuota(t *testing.T) {
@@ -840,6 +842,101 @@ func TestConcurrentUploadActivationAndThumbnailUpdate(t *testing.T) {
 	}
 }
 
+type fakeShareMailer struct {
+	mu      sync.Mutex
+	sent    []notify.ShareEmail
+	sendErr error
+}
+
+func (f *fakeShareMailer) SendShareEmail(_ context.Context, email notify.ShareEmail) (notify.DeliveryResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, email)
+	if f.sendErr != nil {
+		return notify.DeliveryResult{Provider: "ses"}, f.sendErr
+	}
+	return notify.DeliveryResult{Provider: "ses", MessageID: "msg-1"}, nil
+}
+
+func TestGrantCollaboratorOptionalEmailNotification(t *testing.T) {
+	env := newMockDriveEnv(t, 1024*1024, 10*1024*1024)
+	defer env.Close()
+
+	mailer := &fakeShareMailer{}
+	env.service.SetShareMailer(mailer)
+
+	folder := env.createFolder(t, "owner", RootFolderID, "Team Docs")
+
+	// 1. Default notify=false must NOT send any email
+	rec := env.doJSON("owner", http.MethodPost, "/api/items/"+folder.ID+"/collaborators", map[string]any{
+		"email": "quiet@example.com",
+		"role":  "viewer",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for silent share, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var silentResp struct {
+		Collaborator CollaboratorGrant       `json:"collaborator"`
+		Notification ShareNotificationResult `json:"notification"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &silentResp)
+	if silentResp.Notification.Requested || silentResp.Notification.Status != "not_requested" {
+		t.Fatalf("expected not_requested notification, got %+v", silentResp.Notification)
+	}
+	if len(mailer.sent) != 0 {
+		t.Fatalf("expected 0 emails sent when notify=false, got %d", len(mailer.sent))
+	}
+
+	// 2. notify=true sends an email containing the folder deep link and optional message
+	rec = env.doJSON("owner", http.MethodPost, "/api/items/"+folder.ID+"/collaborators", map[string]any{
+		"email":   "teammate@example.com",
+		"role":    "editor",
+		"notify":  true,
+		"message": "Here are the specs!",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for notified share, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var notifiedResp struct {
+		Collaborator CollaboratorGrant       `json:"collaborator"`
+		Notification ShareNotificationResult `json:"notification"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &notifiedResp)
+	if !notifiedResp.Notification.Requested || notifiedResp.Notification.Status != "sent" || notifiedResp.Notification.Provider != "ses" {
+		t.Fatalf("expected sent notification, got %+v", notifiedResp.Notification)
+	}
+	if len(mailer.sent) != 1 {
+		t.Fatalf("expected 1 email sent, got %d", len(mailer.sent))
+	}
+	sent := mailer.sent[0]
+	if sent.RecipientEmail != "teammate@example.com" || sent.OwnerEmail != "owner@example.com" || sent.ItemName != "Team Docs" || sent.ItemType != ItemTypeFolder || sent.Role != RoleEditor || sent.Message != "Here are the specs!" {
+		t.Fatalf("unexpected email fields: %+v", sent)
+	}
+	expectedURL := "http://localhost:3000/drive?folder=" + url.QueryEscape(folder.ID) + "&owner=owner&view=shared"
+	if sent.ShareURL != expectedURL {
+		t.Fatalf("expected folder deep link %q, got %q", expectedURL, sent.ShareURL)
+	}
+
+	// 3. Mailer failure must not block collaborator access grant
+	mailer.sendErr = errors.New("ses down")
+	rec = env.doJSON("owner", http.MethodPost, "/api/items/"+folder.ID+"/collaborators", map[string]any{
+		"email":  "backup@example.com",
+		"role":   "viewer",
+		"notify": true,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 even when mailer fails, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var failedResp struct {
+		Collaborator CollaboratorGrant       `json:"collaborator"`
+		Notification ShareNotificationResult `json:"notification"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &failedResp)
+	if failedResp.Collaborator.RecipientEmail != "backup@example.com" || failedResp.Notification.Status != "failed" {
+		t.Fatalf("expected grant saved with failed notification, got %+v", failedResp)
+	}
+}
+
 // --- In-Memory DynamoDB + S3 Mock Server ---
 
 type mockS3Version struct {
@@ -850,10 +947,11 @@ type mockS3Version struct {
 }
 
 type mockDriveEnv struct {
-	t      *testing.T
-	server *httptest.Server
-	mux    *http.ServeMux
-	store  *Store
+	t       *testing.T
+	server  *httptest.Server
+	mux     *http.ServeMux
+	store   *Store
+	service *Service
 
 	mu         sync.Mutex
 	table      map[string]map[string]awsclient.AttrValue // "PK|SK" -> item
@@ -911,6 +1009,7 @@ func newMockDriveEnv(t *testing.T, maxUpload, quotaLimit int64) *mockDriveEnv {
 	store := NewStore(dynamoClient)
 	env.store = store
 	svc := NewService(cfg, store, s3Client)
+	env.service = svc
 	handler := NewHandler(cfg, svc)
 
 	mux := http.NewServeMux()

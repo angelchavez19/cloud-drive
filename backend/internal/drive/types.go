@@ -156,6 +156,19 @@ type CollaboratorGrant struct {
 	UpdatedAt      string `json:"updatedAt"`
 }
 
+type GrantCollaboratorOptions struct {
+	Notify  bool
+	Message string
+}
+
+type ShareNotificationResult struct {
+	Requested bool   `json:"requested"`
+	Status    string `json:"status"` // "not_requested", "sent", "simulated", or "failed"
+	Provider  string `json:"provider,omitempty"`
+	ShareURL  string `json:"shareUrl,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
 type SharedWithMeItem struct {
 	OwnerSub   string `json:"ownerSub"`
 	OwnerEmail string `json:"ownerEmail"`

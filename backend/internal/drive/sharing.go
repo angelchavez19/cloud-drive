@@ -12,9 +12,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"cloud-drive/backend/internal/notify"
 )
 
 const (
@@ -103,28 +107,50 @@ func normalizeCollaboratorEmail(raw string) (string, error) {
 	return email, nil
 }
 
-func (s *Service) GrantCollaborator(ctx context.Context, ownerSub, ownerEmail, itemID, rawRecipientEmail, role string) (CollaboratorGrant, error) {
+const maxShareMessageRunes = 500
+
+func buildSharedItemURL(frontendURL, ownerSub string, item Item) string {
+	base := strings.TrimRight(strings.TrimSpace(frontendURL), "/")
+	if base == "" {
+		base = "http://localhost:3000"
+	}
+	params := url.Values{}
+	params.Set("view", "shared")
+	params.Set("owner", ownerSub)
+	if item.Type == ItemTypeFolder {
+		params.Set("folder", item.ID)
+	} else {
+		params.Set("item", item.ID)
+	}
+	return base + "/drive?" + params.Encode()
+}
+
+func (s *Service) GrantCollaborator(ctx context.Context, ownerSub, ownerEmail, itemID, rawRecipientEmail, role string, opts GrantCollaboratorOptions) (CollaboratorGrant, ShareNotificationResult, error) {
 	recipient, err := normalizeCollaboratorEmail(rawRecipientEmail)
 	if err != nil {
-		return CollaboratorGrant{}, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+		return CollaboratorGrant{}, ShareNotificationResult{}, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
 	}
 	if strings.EqualFold(recipient, strings.TrimSpace(ownerEmail)) {
-		return CollaboratorGrant{}, fmt.Errorf("%w: you cannot share a file with yourself", ErrInvalidInput)
+		return CollaboratorGrant{}, ShareNotificationResult{}, fmt.Errorf("%w: you cannot share a file with yourself", ErrInvalidInput)
 	}
 	role = strings.ToLower(strings.TrimSpace(role))
 	if role != RoleViewer && role != RoleEditor {
-		return CollaboratorGrant{}, fmt.Errorf("%w: role must be 'viewer' or 'editor'", ErrInvalidInput)
+		return CollaboratorGrant{}, ShareNotificationResult{}, fmt.Errorf("%w: role must be 'viewer' or 'editor'", ErrInvalidInput)
+	}
+	message := strings.TrimSpace(opts.Message)
+	if utf8.RuneCountInString(message) > maxShareMessageRunes {
+		return CollaboratorGrant{}, ShareNotificationResult{}, fmt.Errorf("%w: notification message must be %d characters or fewer", ErrInvalidInput, maxShareMessageRunes)
 	}
 
 	item, ok, err := s.store.GetItem(ctx, ownerSub, itemID)
 	if err != nil {
-		return CollaboratorGrant{}, err
+		return CollaboratorGrant{}, ShareNotificationResult{}, err
 	}
 	if !ok || item.Status != StatusActive {
-		return CollaboratorGrant{}, ErrNotFound
+		return CollaboratorGrant{}, ShareNotificationResult{}, ErrNotFound
 	}
 	if item.Type != ItemTypeFile && item.Type != ItemTypeFolder {
-		return CollaboratorGrant{}, ErrInvalidInput
+		return CollaboratorGrant{}, ShareNotificationResult{}, ErrInvalidInput
 	}
 
 	now := s.nowFunc().UTC().Format(time.RFC3339)
@@ -143,9 +169,43 @@ func (s *Service) GrantCollaborator(ctx context.Context, ownerSub, ownerEmail, i
 		UpdatedAt:      now,
 	}
 	if err := s.store.PutCollaboratorGrant(ctx, grant); err != nil {
-		return CollaboratorGrant{}, err
+		return CollaboratorGrant{}, ShareNotificationResult{}, err
 	}
-	return grant, nil
+
+	notification := ShareNotificationResult{
+		Requested: opts.Notify,
+		Status:    "not_requested",
+	}
+	if opts.Notify {
+		shareURL := buildSharedItemURL(s.cfg.FrontendURL, ownerSub, item)
+		notification.ShareURL = shareURL
+		if s.shareMailer == nil {
+			notification.Status = "failed"
+			notification.Detail = "Email notifications are not configured on this server."
+			return grant, notification, nil
+		}
+		delivery, sendErr := s.shareMailer.SendShareEmail(ctx, notify.ShareEmail{
+			RecipientEmail: recipient,
+			OwnerEmail:     grant.OwnerEmail,
+			ItemName:       item.Name,
+			ItemType:       item.Type,
+			Role:           grant.Role,
+			ShareURL:       shareURL,
+			Message:        message,
+		})
+		notification.Provider = delivery.Provider
+		if sendErr != nil {
+			notification.Status = "failed"
+			notification.Detail = "Access was granted, but the email notification could not be delivered."
+		} else if delivery.Simulated {
+			notification.Status = "simulated"
+			notification.Detail = "Access granted. No email provider (SES/SMTP) is configured, so the email was logged on the server."
+		} else {
+			notification.Status = "sent"
+		}
+	}
+
+	return grant, notification, nil
 }
 
 func (s *Service) ListItemCollaborators(ctx context.Context, ownerSub, itemID string) ([]CollaboratorGrant, error) {
@@ -361,18 +421,34 @@ func (h *Handler) HandleGrantCollaborator(w http.ResponseWriter, r *http.Request
 	}
 	itemID := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Email string `json:"email"`
-		Role  string `json:"role"`
+		Email   string `json:"email"`
+		Role    string `json:"role"`
+		Notify  bool   `json:"notify"`
+		Message string `json:"message"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	grant, err := h.service.GrantCollaborator(r.Context(), user.Sub, user.Email, itemID, body.Email, body.Role)
+	grant, notification, err := h.service.GrantCollaborator(
+		r.Context(),
+		user.Sub,
+		user.Email,
+		itemID,
+		body.Email,
+		body.Role,
+		GrantCollaboratorOptions{
+			Notify:  body.Notify,
+			Message: body.Message,
+		},
+	)
 	if err != nil {
 		h.writeDriveError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"collaborator": grant})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"collaborator": grant,
+		"notification": notification,
+	})
 }
 
 func (h *Handler) HandleRevokeCollaborator(w http.ResponseWriter, r *http.Request) {

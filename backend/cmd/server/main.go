@@ -15,6 +15,7 @@ import (
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
 	"cloud-drive/backend/internal/drive"
+	"cloud-drive/backend/internal/notify"
 	"cloud-drive/backend/internal/thumbnail"
 )
 
@@ -62,6 +63,7 @@ func main() {
 	driveService.SetThumbnailEligibility(func(mimeType, fileName string) bool {
 		return thumbnail.IsEligibleHint(mimeType, fileName) != thumbnail.KindNone
 	})
+	driveService.SetShareMailer(notify.NewMailer(cfg, awsCredProvider, httpClient, logger))
 	driveHandler := drive.NewHandler(cfg, driveService)
 
 	sqsClient := awsclient.NewSQSClient(awsclient.SQSConfig{
