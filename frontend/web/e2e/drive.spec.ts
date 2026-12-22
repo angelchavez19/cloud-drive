@@ -187,7 +187,7 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
       .getByRole("button", { name: "Share & send email" })
       .click();
     await expect(
-      folderShareDialog.getByText("teammate@example.com"),
+      folderShareDialog.getByText("teammate@example.com", { exact: true }),
     ).toBeVisible();
     await expect(
       folderShareDialog.getByText(/Shared with teammate@example\.com/),
@@ -367,7 +367,9 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await shareDialog.getByLabel("Collaborator role").click();
     await ownerPage.getByRole("option", { name: "Editor" }).click();
     await shareDialog.getByRole("button", { name: "Share with user" }).click();
-    await expect(shareDialog.getByText(collabEmail)).toBeVisible();
+    await expect(
+      shareDialog.getByText(collabEmail, { exact: true }),
+    ).toBeVisible();
     await ownerCtx.close();
 
     // Collaborator registers, opens Shared with me, opens Shared Project, and sees brief.txt
