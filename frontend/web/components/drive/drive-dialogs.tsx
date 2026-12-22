@@ -281,6 +281,37 @@ export function MoveDialog({
   }
   const availableFolders = folders.filter((f) => !excludedIds.has(f.id));
 
+  // Order folders as a depth-first tree under "root" so nested folders render indented under their parent.
+  const folderTree = (() => {
+    const byId = new Map(availableFolders.map((f) => [f.id, f]));
+    const childrenByParent = new Map<string, DriveItem[]>();
+    for (const folder of availableFolders) {
+      const parentKey =
+        folder.parentId && byId.has(folder.parentId) ? folder.parentId : "root";
+      const list = childrenByParent.get(parentKey) ?? [];
+      list.push(folder);
+      childrenByParent.set(parentKey, list);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    const ordered: { folder: DriveItem; depth: number; path: string }[] = [];
+    const visited = new Set<string>();
+    const visit = (parentId: string, depth: number, parentPath: string) => {
+      const children = childrenByParent.get(parentId) ?? [];
+      for (const child of children) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+        const path = `${parentPath} / ${child.name}`;
+        ordered.push({ folder: child, depth, path });
+        visit(child.id, depth + 1, path);
+      }
+    };
+    visit("root", 1, "My Drive");
+    return ordered;
+  })();
+
   async function handleSubmit() {
     if (items.length === 0) return;
     setSubmitting(true);
@@ -311,7 +342,7 @@ export function MoveDialog({
           <DialogDescription>Choose a destination folder.</DialogDescription>
         </DialogHeader>
 
-        <div className="max-h-60 space-y-1 overflow-y-auto rounded-lg border p-1.5">
+        <div className="max-h-60 space-y-0.5 overflow-y-auto rounded-lg border p-1.5">
           {loading ? (
             <div className="flex items-center justify-center py-6 text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
@@ -321,27 +352,40 @@ export function MoveDialog({
               <button
                 type="button"
                 onClick={() => setSelectedId("root")}
-                className={`flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors ${
+                className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-sm transition-colors ${
                   selectedId === "root"
                     ? "bg-primary/10 font-medium text-primary"
                     : "hover:bg-muted"
                 }`}
               >
-                <Folder className="size-4 shrink-0" />
-                <span>My Drive (Root)</span>
+                <Folder className="mr-2 size-4 shrink-0" />
+                <span className="truncate">My Drive (Root)</span>
               </button>
-              {availableFolders.map((folder) => (
+              {folderTree.map(({ folder, depth, path }) => (
                 <button
                   key={folder.id}
                   type="button"
+                  title={path}
+                  data-depth={depth}
                   onClick={() => setSelectedId(folder.id)}
-                  className={`flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors ${
+                  className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-sm transition-colors ${
                     selectedId === folder.id
                       ? "bg-primary/10 font-medium text-primary"
                       : "hover:bg-muted"
                   }`}
                 >
-                  <Folder className="size-4 shrink-0" />
+                  <span
+                    aria-hidden="true"
+                    className="flex shrink-0 items-center"
+                  >
+                    {Array.from({ length: depth }, (_, level) => (
+                      <span
+                        key={`${folder.id}-lvl-${level}`}
+                        className="ml-[7px] h-5 w-[17px] shrink-0 border-l border-border/70"
+                      />
+                    ))}
+                  </span>
+                  <Folder className="mr-2 size-4 shrink-0" />
                   <span className="truncate">{folder.name}</span>
                 </button>
               ))}
