@@ -4,6 +4,7 @@ import { cn } from "cn";
 import {
   AlertCircle,
   CheckCircle2,
+  CheckSquare,
   ChevronRight,
   Clock,
   Download,
@@ -16,6 +17,7 @@ import {
   FileVideo,
   Folder,
   FolderInput,
+  FolderOpen,
   FolderPlus,
   HardDrive,
   History,
@@ -28,6 +30,7 @@ import {
   MoreVertical,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -41,6 +44,7 @@ import Link from "next/link";
 import {
   type ChangeEvent,
   type DragEvent,
+  type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
   useRef,
@@ -59,6 +63,14 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -123,6 +135,12 @@ const NOTICE_MESSAGES: Record<string, string> = {
   password_already_set:
     "This account already has email & password sign-in enabled.",
 };
+
+type ContextMenuTarget =
+  | { kind: "container" }
+  | { kind: "item"; item: DriveItem }
+  | { kind: "multi"; items: DriveItem[] }
+  | { kind: "shared"; entry: SharedWithMeItem };
 
 interface UploadTask {
   localId: string;
@@ -281,6 +299,12 @@ export function DriveWorkspace({
     confirmLabel: string;
     onConfirm: () => Promise<void>;
   } | null>(null);
+
+  // Right-click context menu
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [contextMenuTarget, setContextMenuTarget] = useState<ContextMenuTarget>(
+    { kind: "container" },
+  );
 
   // Drag & drop (external uploads + internal move to folders/breadcrumbs)
   const [isDragging, setIsDragging] = useState(false);
@@ -828,6 +852,47 @@ export function DriveWorkspace({
     }
   }
 
+  function handleExplorerContextMenuCapture(
+    e: ReactMouseEvent<HTMLDivElement>,
+  ) {
+    const targetEl = e.target instanceof Element ? e.target : null;
+
+    const driveItemEl = targetEl?.closest<HTMLElement>(
+      "[data-context-item-id]",
+    );
+    if (driveItemEl) {
+      const itemId = driveItemEl.dataset.contextItemId;
+      const clickedItem = items.find((it) => it.id === itemId);
+      if (clickedItem) {
+        if (selectedIds.size > 1 && selectedIds.has(clickedItem.id)) {
+          setContextMenuTarget({
+            kind: "multi",
+            items: items.filter((it) => selectedIds.has(it.id)),
+          });
+        } else {
+          setContextMenuTarget({ kind: "item", item: clickedItem });
+        }
+        return;
+      }
+    }
+
+    const sharedItemEl = targetEl?.closest<HTMLElement>(
+      "[data-shared-context-key]",
+    );
+    if (sharedItemEl) {
+      const key = sharedItemEl.dataset.sharedContextKey;
+      const entry = sharedItems.find(
+        (s) => `${s.ownerSub}:${s.item.id}` === key,
+      );
+      if (entry) {
+        setContextMenuTarget({ kind: "shared", entry });
+        return;
+      }
+    }
+
+    setContextMenuTarget({ kind: "container" });
+  }
+
   const quotaPercent =
     quota && quota.limitBytes > 0
       ? Math.min(100, Math.round((quota.usedBytes / quota.limitBytes) * 100))
@@ -1357,225 +1422,381 @@ export function DriveWorkspace({
           )}
 
           {/* Scrollable Files Explorer */}
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 lg:px-6 lg:pb-6">
-            {/* Explorer Body */}
-            {loading ? (
-              <div className="space-y-2 rounded-xl border bg-background p-4">
-                <Skeleton className="h-10 w-full" />
-                <Skeleton className="h-10 w-full" />
-                <Skeleton className="h-10 w-full" />
-              </div>
-            ) : navView === "shared" && !debouncedSearch ? (
-              sharedItems.length === 0 ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-background p-12 text-center">
-                  <Users className="size-10 text-muted-foreground/60" />
-                  <p className="font-medium">No files shared with you yet</p>
-                  <p className="text-sm text-muted-foreground">
-                    Files others share with {user.email} will appear here.
-                  </p>
-                </div>
-              ) : (
-                <div className="shrink-0 overflow-hidden rounded-xl border bg-background">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Name</TableHead>
-                        <TableHead className="hidden sm:table-cell">
-                          Shared by
-                        </TableHead>
-                        <TableHead>Access</TableHead>
-                        <TableHead className="hidden md:table-cell">
-                          Size
-                        </TableHead>
-                        <TableHead className="w-12 text-right">
-                          <span className="sr-only">Actions</span>
-                        </TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {sharedItems.map((entry) => (
-                        <TableRow key={`${entry.ownerSub}-${entry.item.id}`}>
-                          <TableCell>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleOpenItem(entry.item, entry.ownerSub)
-                              }
-                              className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
-                            >
-                              <ItemIcon
-                                item={entry.item}
-                                className="size-4 shrink-0"
-                              />
-                              <span className="truncate">
-                                {entry.item.name}
-                              </span>
-                            </button>
-                          </TableCell>
-                          <TableCell className="hidden text-muted-foreground sm:table-cell">
-                            {entry.ownerEmail || "CloudDrive user"}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="secondary" className="capitalize">
-                              {entry.role}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="hidden text-muted-foreground md:table-cell">
-                            {entry.item.type === "FOLDER"
-                              ? "—"
-                              : formatBytes(entry.item.size)}
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={`Actions for ${entry.item.name}`}
-                                >
-                                  <MoreVertical className="size-4" />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end" className="w-40">
-                                <DropdownMenuItem
-                                  onSelect={() =>
-                                    handleOpenItem(entry.item, entry.ownerSub)
-                                  }
-                                >
-                                  {entry.item.type === "FOLDER" ? (
-                                    <>
-                                      <Folder />
-                                      Open folder
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Eye />
-                                      Preview
-                                    </>
-                                  )}
-                                </DropdownMenuItem>
-                                {entry.item.type === "FILE" && (
-                                  <DropdownMenuItem
-                                    onSelect={() =>
-                                      void handleDownload(
-                                        entry.item,
-                                        entry.ownerSub,
-                                      )
-                                    }
-                                  >
-                                    <Download />
-                                    Download
-                                  </DropdownMenuItem>
-                                )}
-                                {entry.role === "editor" && (
-                                  <>
-                                    <DropdownMenuSeparator />
-                                    <DropdownMenuItem
-                                      onSelect={() => {
-                                        setRenameSharedOwner(entry.ownerSub);
-                                        setRenameTarget(entry.item);
-                                      }}
-                                    >
-                                      <Pencil />
-                                      Rename
-                                    </DropdownMenuItem>
-                                  </>
-                                )}
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
-              )
-            ) : items.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-background p-12 text-center">
-                {navView === "trash" ? (
-                  <>
-                    <Trash2 className="size-10 text-muted-foreground/60" />
-                    <p className="font-medium">Trash is empty</p>
-                    <p className="text-sm text-muted-foreground">
-                      Items moved to Trash will appear here.
-                    </p>
-                  </>
-                ) : debouncedSearch ? (
-                  <>
-                    <Search className="size-10 text-muted-foreground/60" />
-                    <p className="font-medium">No matching files or folders</p>
-                    <p className="text-sm text-muted-foreground">
-                      Try a different search term.
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <Upload className="size-10 text-muted-foreground/60" />
-                    <div className="space-y-1">
-                      <p className="font-medium">Drop files here to upload</p>
+          <ContextMenu modal={false} onOpenChange={setContextMenuOpen}>
+            <ContextMenuTrigger asChild>
+              <div
+                data-testid="drive-explorer-area"
+                onContextMenuCapture={handleExplorerContextMenuCapture}
+                className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 lg:px-6 lg:pb-6"
+              >
+                {/* Explorer Body */}
+                {loading ? (
+                  <div className="space-y-2 rounded-xl border bg-background p-4">
+                    <Skeleton className="h-10 w-full" />
+                    <Skeleton className="h-10 w-full" />
+                    <Skeleton className="h-10 w-full" />
+                  </div>
+                ) : navView === "shared" && !debouncedSearch ? (
+                  sharedItems.length === 0 ? (
+                    <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-background p-12 text-center">
+                      <Users className="size-10 text-muted-foreground/60" />
+                      <p className="font-medium">
+                        No files shared with you yet
+                      </p>
                       <p className="text-sm text-muted-foreground">
-                        Or create a folder to organize your CloudDrive.
+                        Files others share with {user.email} will appear here.
                       </p>
                     </div>
-                    <div className="mt-2 flex items-center gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <Upload />
-                        Upload files
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setNewFolderOpen(true)}
-                      >
-                        <FolderPlus />
-                        New folder
-                      </Button>
+                  ) : (
+                    <div className="shrink-0 overflow-hidden rounded-xl border bg-background">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Name</TableHead>
+                            <TableHead className="hidden sm:table-cell">
+                              Shared by
+                            </TableHead>
+                            <TableHead>Access</TableHead>
+                            <TableHead className="hidden md:table-cell">
+                              Size
+                            </TableHead>
+                            <TableHead className="w-12 text-right">
+                              <span className="sr-only">Actions</span>
+                            </TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {sharedItems.map((entry) => {
+                            const sharedKey = `${entry.ownerSub}:${entry.item.id}`;
+                            const isSharedContextActive =
+                              contextMenuOpen &&
+                              contextMenuTarget.kind === "shared" &&
+                              `${contextMenuTarget.entry.ownerSub}:${contextMenuTarget.entry.item.id}` ===
+                                sharedKey;
+                            return (
+                              <TableRow
+                                key={`${entry.ownerSub}-${entry.item.id}`}
+                                data-shared-context-key={sharedKey}
+                                className={cn(
+                                  isSharedContextActive &&
+                                    "bg-primary/5 ring-1 ring-inset ring-primary/40",
+                                )}
+                              >
+                                <TableCell>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleOpenItem(entry.item, entry.ownerSub)
+                                    }
+                                    className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
+                                  >
+                                    <ItemIcon
+                                      item={entry.item}
+                                      className="size-4 shrink-0"
+                                    />
+                                    <span className="truncate">
+                                      {entry.item.name}
+                                    </span>
+                                  </button>
+                                </TableCell>
+                                <TableCell className="hidden text-muted-foreground sm:table-cell">
+                                  {entry.ownerEmail || "CloudDrive user"}
+                                </TableCell>
+                                <TableCell>
+                                  <Badge
+                                    variant="secondary"
+                                    className="capitalize"
+                                  >
+                                    {entry.role}
+                                  </Badge>
+                                </TableCell>
+                                <TableCell className="hidden text-muted-foreground md:table-cell">
+                                  {entry.item.type === "FOLDER"
+                                    ? "—"
+                                    : formatBytes(entry.item.size)}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  <DropdownMenu>
+                                    <DropdownMenuTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        aria-label={`Actions for ${entry.item.name}`}
+                                      >
+                                        <MoreVertical className="size-4" />
+                                      </Button>
+                                    </DropdownMenuTrigger>
+                                    <DropdownMenuContent
+                                      align="end"
+                                      className="w-40"
+                                    >
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          handleOpenItem(
+                                            entry.item,
+                                            entry.ownerSub,
+                                          )
+                                        }
+                                      >
+                                        {entry.item.type === "FOLDER" ? (
+                                          <>
+                                            <Folder />
+                                            Open folder
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Eye />
+                                            Preview
+                                          </>
+                                        )}
+                                      </DropdownMenuItem>
+                                      {entry.item.type === "FILE" && (
+                                        <DropdownMenuItem
+                                          onSelect={() =>
+                                            void handleDownload(
+                                              entry.item,
+                                              entry.ownerSub,
+                                            )
+                                          }
+                                        >
+                                          <Download />
+                                          Download
+                                        </DropdownMenuItem>
+                                      )}
+                                      {entry.role === "editor" && (
+                                        <>
+                                          <DropdownMenuSeparator />
+                                          <DropdownMenuItem
+                                            onSelect={() => {
+                                              setRenameSharedOwner(
+                                                entry.ownerSub,
+                                              );
+                                              setRenameTarget(entry.item);
+                                            }}
+                                          >
+                                            <Pencil />
+                                            Rename
+                                          </DropdownMenuItem>
+                                        </>
+                                      )}
+                                    </DropdownMenuContent>
+                                  </DropdownMenu>
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </TableBody>
+                      </Table>
                     </div>
-                  </>
-                )}
-              </div>
-            ) : layout === "list" ? (
-              <div className="shrink-0 overflow-hidden rounded-xl border bg-background">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="w-10">
-                        <Checkbox
-                          checked={
-                            items.length > 0 &&
-                            selectedIds.size === items.length
-                          }
-                          onCheckedChange={toggleSelectAll}
-                          aria-label="Select all"
-                        />
-                      </TableHead>
-                      <TableHead>Name</TableHead>
-                      <TableHead className="hidden sm:table-cell">
-                        Modified
-                      </TableHead>
-                      <TableHead className="hidden md:table-cell">
-                        Size
-                      </TableHead>
-                      <TableHead className="w-12 text-right">
-                        <span className="sr-only">Actions</span>
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
+                  )
+                ) : items.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-background p-12 text-center">
+                    {navView === "trash" ? (
+                      <>
+                        <Trash2 className="size-10 text-muted-foreground/60" />
+                        <p className="font-medium">Trash is empty</p>
+                        <p className="text-sm text-muted-foreground">
+                          Items moved to Trash will appear here.
+                        </p>
+                      </>
+                    ) : debouncedSearch ? (
+                      <>
+                        <Search className="size-10 text-muted-foreground/60" />
+                        <p className="font-medium">
+                          No matching files or folders
+                        </p>
+                        <p className="text-sm text-muted-foreground">
+                          Try a different search term.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="size-10 text-muted-foreground/60" />
+                        <div className="space-y-1">
+                          <p className="font-medium">
+                            Drop files here to upload
+                          </p>
+                          <p className="text-sm text-muted-foreground">
+                            Or create a folder to organize your CloudDrive.
+                          </p>
+                        </div>
+                        <div className="mt-2 flex items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => fileInputRef.current?.click()}
+                          >
+                            <Upload />
+                            Upload files
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setNewFolderOpen(true)}
+                          >
+                            <FolderPlus />
+                            New folder
+                          </Button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : layout === "list" ? (
+                  <div className="shrink-0 overflow-hidden rounded-xl border bg-background">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-10">
+                            <Checkbox
+                              checked={
+                                items.length > 0 &&
+                                selectedIds.size === items.length
+                              }
+                              onCheckedChange={toggleSelectAll}
+                              aria-label="Select all"
+                            />
+                          </TableHead>
+                          <TableHead>Name</TableHead>
+                          <TableHead className="hidden sm:table-cell">
+                            Modified
+                          </TableHead>
+                          <TableHead className="hidden md:table-cell">
+                            Size
+                          </TableHead>
+                          <TableHead className="w-12 text-right">
+                            <span className="sr-only">Actions</span>
+                          </TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {items.map((item) => {
+                          const isFolder = item.type === "FOLDER";
+                          const isItemDragging = draggedItemIds.includes(
+                            item.id,
+                          );
+                          const isFolderDropTarget =
+                            isFolder && dropTargetId === `folder:${item.id}`;
+                          const isItemContextActive =
+                            contextMenuOpen &&
+                            ((contextMenuTarget.kind === "item" &&
+                              contextMenuTarget.item.id === item.id) ||
+                              (contextMenuTarget.kind === "multi" &&
+                                selectedIds.has(item.id)));
+                          return (
+                            <TableRow
+                              key={item.id}
+                              data-context-item-id={item.id}
+                              draggable={navView !== "trash"}
+                              onDragStart={(e) => handleItemDragStart(e, item)}
+                              onDragEnd={handleItemDragEnd}
+                              onDragOver={(e) => {
+                                if (isFolder) {
+                                  handleFolderDragOver(
+                                    e,
+                                    item.id,
+                                    `folder:${item.id}`,
+                                  );
+                                }
+                              }}
+                              onDragLeave={(e) => {
+                                if (isFolder) {
+                                  handleFolderDragLeave(e, `folder:${item.id}`);
+                                }
+                              }}
+                              onDrop={(e) => {
+                                if (isFolder) {
+                                  handleFolderDrop(e, item.id, item.name);
+                                }
+                              }}
+                              data-state={
+                                selectedIds.has(item.id)
+                                  ? "selected"
+                                  : undefined
+                              }
+                              className={cn(
+                                navView !== "trash" &&
+                                  "cursor-grab active:cursor-grabbing",
+                                isItemDragging && "opacity-50",
+                                isItemContextActive &&
+                                  "bg-primary/5 ring-1 ring-inset ring-primary/40",
+                                isFolderDropTarget &&
+                                  "bg-primary/10 ring-2 ring-inset ring-primary",
+                              )}
+                            >
+                              <TableCell>
+                                <Checkbox
+                                  checked={selectedIds.has(item.id)}
+                                  onCheckedChange={() => toggleSelect(item.id)}
+                                  aria-label={`Select ${item.name}`}
+                                />
+                              </TableCell>
+                              <TableCell>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenItem(item)}
+                                  className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
+                                >
+                                  <ItemIcon
+                                    item={item}
+                                    className="size-4 shrink-0"
+                                  />
+                                  <span className="truncate">{item.name}</span>
+                                </button>
+                              </TableCell>
+                              <TableCell className="hidden text-muted-foreground sm:table-cell">
+                                {formatDate(item.updatedAt)}
+                              </TableCell>
+                              <TableCell className="hidden text-muted-foreground md:table-cell">
+                                {item.type === "FOLDER"
+                                  ? "—"
+                                  : formatBytes(item.size)}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <ItemActionsMenu
+                                  item={item}
+                                  isTrash={navView === "trash"}
+                                  onPreview={() => setPreviewTarget(item)}
+                                  onDownload={() => void handleDownload(item)}
+                                  onShare={() => setShareTarget(item)}
+                                  onVersions={() => setVersionTarget(item)}
+                                  onRename={() => setRenameTarget(item)}
+                                  onMove={() => setMoveTargets([item])}
+                                  onTrash={() =>
+                                    void handleTrashItems([item.id])
+                                  }
+                                  onRestore={() =>
+                                    void handleRestoreItems([item.id])
+                                  }
+                                  onDeleteForever={() =>
+                                    promptPermanentDelete([item.id], item.name)
+                                  }
+                                />
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </div>
+                ) : (
+                  <ul className="grid shrink-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
                     {items.map((item) => {
                       const isFolder = item.type === "FOLDER";
                       const isItemDragging = draggedItemIds.includes(item.id);
                       const isFolderDropTarget =
                         isFolder && dropTargetId === `folder:${item.id}`;
+                      const isItemContextActive =
+                        contextMenuOpen &&
+                        ((contextMenuTarget.kind === "item" &&
+                          contextMenuTarget.item.id === item.id) ||
+                          (contextMenuTarget.kind === "multi" &&
+                            selectedIds.has(item.id)));
                       return (
-                        <TableRow
+                        <li
                           key={item.id}
+                          data-context-item-id={item.id}
                           draggable={navView !== "trash"}
                           onDragStart={(e) => handleItemDragStart(e, item)}
                           onDragEnd={handleItemDragEnd}
@@ -1598,46 +1819,25 @@ export function DriveWorkspace({
                               handleFolderDrop(e, item.id, item.name);
                             }
                           }}
-                          data-state={
-                            selectedIds.has(item.id) ? "selected" : undefined
-                          }
                           className={cn(
+                            "group flex flex-col justify-between gap-3 rounded-xl border bg-background p-3 transition-colors hover:border-primary/40",
                             navView !== "trash" &&
                               "cursor-grab active:cursor-grabbing",
+                            selectedIds.has(item.id) &&
+                              "border-primary bg-primary/5",
+                            isItemContextActive &&
+                              "border-primary/60 bg-primary/5 ring-1 ring-primary/40",
                             isItemDragging && "opacity-50",
                             isFolderDropTarget &&
-                              "bg-primary/10 ring-2 ring-inset ring-primary",
+                              "border-primary bg-primary/10 ring-2 ring-primary",
                           )}
                         >
-                          <TableCell>
+                          <div className="flex items-start justify-between gap-2">
                             <Checkbox
                               checked={selectedIds.has(item.id)}
                               onCheckedChange={() => toggleSelect(item.id)}
                               aria-label={`Select ${item.name}`}
                             />
-                          </TableCell>
-                          <TableCell>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenItem(item)}
-                              className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
-                            >
-                              <ItemIcon
-                                item={item}
-                                className="size-4 shrink-0"
-                              />
-                              <span className="truncate">{item.name}</span>
-                            </button>
-                          </TableCell>
-                          <TableCell className="hidden text-muted-foreground sm:table-cell">
-                            {formatDate(item.updatedAt)}
-                          </TableCell>
-                          <TableCell className="hidden text-muted-foreground md:table-cell">
-                            {item.type === "FOLDER"
-                              ? "—"
-                              : formatBytes(item.size)}
-                          </TableCell>
-                          <TableCell className="text-right">
                             <ItemActionsMenu
                               item={item}
                               isTrash={navView === "trash"}
@@ -1655,129 +1855,369 @@ export function DriveWorkspace({
                                 promptPermanentDelete([item.id], item.name)
                               }
                             />
-                          </TableCell>
-                        </TableRow>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenItem(item)}
+                            className="flex flex-col items-start gap-2.5 text-left"
+                          >
+                            <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-lg bg-muted/50">
+                              {item.type === "FILE" &&
+                              item.thumbnailUrl &&
+                              !failedThumbIds.has(item.id) ? (
+                                // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
+                                <img
+                                  src={item.thumbnailUrl}
+                                  alt={item.name}
+                                  draggable={false}
+                                  loading="lazy"
+                                  onError={() =>
+                                    setFailedThumbIds((prev) => {
+                                      const next = new Set(prev);
+                                      next.add(item.id);
+                                      return next;
+                                    })
+                                  }
+                                  className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                                />
+                              ) : (
+                                <>
+                                  <ItemIcon item={item} className="size-10" />
+                                  {item.thumbnailStatus === "PENDING" && (
+                                    <span
+                                      title="Generating thumbnail"
+                                      className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
+                                    >
+                                      <Loader2 className="size-3 animate-spin" />
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                            <div className="w-full space-y-0.5">
+                              <p className="truncate text-sm font-medium">
+                                {item.name}
+                              </p>
+                              <p className="text-xs text-muted-foreground">
+                                {item.type === "FOLDER"
+                                  ? "Folder"
+                                  : formatBytes(item.size)}
+                              </p>
+                            </div>
+                          </button>
+                        </li>
                       );
                     })}
-                  </TableBody>
-                </Table>
+                  </ul>
+                )}
               </div>
-            ) : (
-              <ul className="grid shrink-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-                {items.map((item) => {
-                  const isFolder = item.type === "FOLDER";
-                  const isItemDragging = draggedItemIds.includes(item.id);
-                  const isFolderDropTarget =
-                    isFolder && dropTargetId === `folder:${item.id}`;
-                  return (
-                    <li
-                      key={item.id}
-                      draggable={navView !== "trash"}
-                      onDragStart={(e) => handleItemDragStart(e, item)}
-                      onDragEnd={handleItemDragEnd}
-                      onDragOver={(e) => {
-                        if (isFolder) {
-                          handleFolderDragOver(e, item.id, `folder:${item.id}`);
-                        }
-                      }}
-                      onDragLeave={(e) => {
-                        if (isFolder) {
-                          handleFolderDragLeave(e, `folder:${item.id}`);
-                        }
-                      }}
-                      onDrop={(e) => {
-                        if (isFolder) {
-                          handleFolderDrop(e, item.id, item.name);
-                        }
-                      }}
-                      className={cn(
-                        "group flex flex-col justify-between gap-3 rounded-xl border bg-background p-3 transition-colors hover:border-primary/40",
-                        navView !== "trash" &&
-                          "cursor-grab active:cursor-grabbing",
-                        selectedIds.has(item.id) &&
-                          "border-primary bg-primary/5",
-                        isItemDragging && "opacity-50",
-                        isFolderDropTarget &&
-                          "border-primary bg-primary/10 ring-2 ring-primary",
-                      )}
+            </ContextMenuTrigger>
+
+            <ContextMenuContent className="w-52">
+              {contextMenuTarget.kind === "item" ? (
+                navView === "trash" ? (
+                  <>
+                    <ContextMenuLabel>
+                      {contextMenuTarget.item.name}
+                    </ContextMenuLabel>
+                    <ContextMenuItem
+                      onSelect={() =>
+                        void handleRestoreItems([contextMenuTarget.item.id])
+                      }
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <Checkbox
-                          checked={selectedIds.has(item.id)}
-                          onCheckedChange={() => toggleSelect(item.id)}
-                          aria-label={`Select ${item.name}`}
-                        />
-                        <ItemActionsMenu
-                          item={item}
-                          isTrash={navView === "trash"}
-                          onPreview={() => setPreviewTarget(item)}
-                          onDownload={() => void handleDownload(item)}
-                          onShare={() => setShareTarget(item)}
-                          onVersions={() => setVersionTarget(item)}
-                          onRename={() => setRenameTarget(item)}
-                          onMove={() => setMoveTargets([item])}
-                          onTrash={() => void handleTrashItems([item.id])}
-                          onRestore={() => void handleRestoreItems([item.id])}
-                          onDeleteForever={() =>
-                            promptPermanentDelete([item.id], item.name)
-                          }
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenItem(item)}
-                        className="flex flex-col items-start gap-2.5 text-left"
+                      <RotateCcw />
+                      Restore
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem
+                      variant="destructive"
+                      onSelect={() =>
+                        promptPermanentDelete(
+                          [contextMenuTarget.item.id],
+                          contextMenuTarget.item.name,
+                        )
+                      }
+                    >
+                      <Trash2 />
+                      Delete forever
+                    </ContextMenuItem>
+                  </>
+                ) : (
+                  <>
+                    <ContextMenuLabel>
+                      {contextMenuTarget.item.name}
+                    </ContextMenuLabel>
+                    {contextMenuTarget.item.type === "FOLDER" ? (
+                      <ContextMenuItem
+                        onSelect={() => handleOpenItem(contextMenuTarget.item)}
                       >
-                        <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-lg bg-muted/50">
-                          {item.type === "FILE" &&
-                          item.thumbnailUrl &&
-                          !failedThumbIds.has(item.id) ? (
-                            // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
-                            <img
-                              src={item.thumbnailUrl}
-                              alt={item.name}
-                              draggable={false}
-                              loading="lazy"
-                              onError={() =>
-                                setFailedThumbIds((prev) => {
-                                  const next = new Set(prev);
-                                  next.add(item.id);
-                                  return next;
-                                })
-                              }
-                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                            />
-                          ) : (
-                            <>
-                              <ItemIcon item={item} className="size-10" />
-                              {item.thumbnailStatus === "PENDING" && (
-                                <span
-                                  title="Generating thumbnail"
-                                  className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
-                                >
-                                  <Loader2 className="size-3 animate-spin" />
-                                </span>
-                              )}
-                            </>
-                          )}
-                        </div>
-                        <div className="w-full space-y-0.5">
-                          <p className="truncate text-sm font-medium">
-                            {item.name}
-                          </p>
-                          <p className="text-xs text-muted-foreground">
-                            {item.type === "FOLDER"
-                              ? "Folder"
-                              : formatBytes(item.size)}
-                          </p>
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
+                        <FolderOpen />
+                        Open folder
+                      </ContextMenuItem>
+                    ) : (
+                      <>
+                        <ContextMenuItem
+                          onSelect={() =>
+                            setPreviewTarget(contextMenuTarget.item)
+                          }
+                        >
+                          <Eye />
+                          Preview
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          onSelect={() =>
+                            void handleDownload(contextMenuTarget.item)
+                          }
+                        >
+                          <Download />
+                          Download
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          onSelect={() =>
+                            setVersionTarget(contextMenuTarget.item)
+                          }
+                        >
+                          <History />
+                          Version history
+                        </ContextMenuItem>
+                      </>
+                    )}
+                    <ContextMenuItem
+                      onSelect={() => setShareTarget(contextMenuTarget.item)}
+                    >
+                      {contextMenuTarget.item.type === "FOLDER" ? (
+                        <Users />
+                      ) : (
+                        <Link2 />
+                      )}
+                      Share
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem
+                      onSelect={() => setRenameTarget(contextMenuTarget.item)}
+                    >
+                      <Pencil />
+                      Rename
+                    </ContextMenuItem>
+                    <ContextMenuItem
+                      onSelect={() => setMoveTargets([contextMenuTarget.item])}
+                    >
+                      <FolderInput />
+                      Move to...
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem
+                      variant="destructive"
+                      onSelect={() =>
+                        void handleTrashItems([contextMenuTarget.item.id])
+                      }
+                    >
+                      <Trash2 />
+                      Move to trash
+                    </ContextMenuItem>
+                  </>
+                )
+              ) : contextMenuTarget.kind === "multi" ? (
+                navView === "trash" ? (
+                  <>
+                    <ContextMenuLabel>
+                      {contextMenuTarget.items.length} items selected
+                    </ContextMenuLabel>
+                    <ContextMenuItem
+                      onSelect={() =>
+                        void handleRestoreItems(
+                          contextMenuTarget.items.map((it) => it.id),
+                        )
+                      }
+                    >
+                      <RotateCcw />
+                      Restore selected
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem
+                      variant="destructive"
+                      onSelect={() =>
+                        promptPermanentDelete(
+                          contextMenuTarget.items.map((it) => it.id),
+                        )
+                      }
+                    >
+                      <Trash2 />
+                      Delete forever
+                    </ContextMenuItem>
+                  </>
+                ) : (
+                  <>
+                    <ContextMenuLabel>
+                      {contextMenuTarget.items.length} items selected
+                    </ContextMenuLabel>
+                    <ContextMenuItem
+                      onSelect={() => setMoveTargets(contextMenuTarget.items)}
+                    >
+                      <FolderInput />
+                      Move to...
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem
+                      variant="destructive"
+                      onSelect={() =>
+                        void handleTrashItems(
+                          contextMenuTarget.items.map((it) => it.id),
+                        )
+                      }
+                    >
+                      <Trash2 />
+                      Move to trash
+                    </ContextMenuItem>
+                  </>
+                )
+              ) : contextMenuTarget.kind === "shared" ? (
+                <>
+                  <ContextMenuLabel>
+                    {contextMenuTarget.entry.item.name}
+                  </ContextMenuLabel>
+                  <ContextMenuItem
+                    onSelect={() =>
+                      handleOpenItem(
+                        contextMenuTarget.entry.item,
+                        contextMenuTarget.entry.ownerSub,
+                      )
+                    }
+                  >
+                    {contextMenuTarget.entry.item.type === "FOLDER" ? (
+                      <>
+                        <FolderOpen />
+                        Open folder
+                      </>
+                    ) : (
+                      <>
+                        <Eye />
+                        Preview
+                      </>
+                    )}
+                  </ContextMenuItem>
+                  {contextMenuTarget.entry.item.type === "FILE" && (
+                    <ContextMenuItem
+                      onSelect={() =>
+                        void handleDownload(
+                          contextMenuTarget.entry.item,
+                          contextMenuTarget.entry.ownerSub,
+                        )
+                      }
+                    >
+                      <Download />
+                      Download
+                    </ContextMenuItem>
+                  )}
+                  {contextMenuTarget.entry.role === "editor" && (
+                    <>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem
+                        onSelect={() => {
+                          setRenameSharedOwner(
+                            contextMenuTarget.entry.ownerSub,
+                          );
+                          setRenameTarget(contextMenuTarget.entry.item);
+                        }}
+                      >
+                        <Pencil />
+                        Rename
+                      </ContextMenuItem>
+                    </>
+                  )}
+                </>
+              ) : navView === "shared" && !debouncedSearch ? (
+                <>
+                  {sharedFolder && (
+                    <>
+                      <ContextMenuItem onSelect={() => setSharedFolder(null)}>
+                        <Users />
+                        Back to Shared with me
+                      </ContextMenuItem>
+                      <ContextMenuSeparator />
+                    </>
+                  )}
+                  <ContextMenuItem onSelect={() => void refreshAll()}>
+                    <RefreshCw />
+                    Refresh
+                  </ContextMenuItem>
+                </>
+              ) : navView === "trash" ? (
+                <>
+                  {items.length > 0 && (
+                    <ContextMenuItem onSelect={toggleSelectAll}>
+                      <CheckSquare />
+                      {selectedIds.size === items.length
+                        ? "Deselect all"
+                        : "Select all"}
+                    </ContextMenuItem>
+                  )}
+                  <ContextMenuItem
+                    onSelect={() =>
+                      setLayout(layout === "list" ? "grid" : "list")
+                    }
+                  >
+                    {layout === "list" ? <LayoutGrid /> : <List />}
+                    {layout === "list"
+                      ? "Switch to grid view"
+                      : "Switch to list view"}
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => void refreshAll()}>
+                    <RefreshCw />
+                    Refresh
+                  </ContextMenuItem>
+                  {items.length > 0 && (
+                    <>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem
+                        variant="destructive"
+                        onSelect={promptEmptyTrash}
+                      >
+                        <Trash2 />
+                        Empty Trash
+                      </ContextMenuItem>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <ContextMenuItem onSelect={() => setNewFolderOpen(true)}>
+                    <FolderPlus />
+                    New folder
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    onSelect={() => fileInputRef.current?.click()}
+                  >
+                    <Upload />
+                    Upload files
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  {items.length > 0 && (
+                    <ContextMenuItem onSelect={toggleSelectAll}>
+                      <CheckSquare />
+                      {selectedIds.size === items.length
+                        ? "Deselect all"
+                        : "Select all"}
+                    </ContextMenuItem>
+                  )}
+                  <ContextMenuItem
+                    onSelect={() =>
+                      setLayout(layout === "list" ? "grid" : "list")
+                    }
+                  >
+                    {layout === "list" ? <LayoutGrid /> : <List />}
+                    {layout === "list"
+                      ? "Switch to grid view"
+                      : "Switch to list view"}
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => void refreshAll()}>
+                    <RefreshCw />
+                    Refresh
+                  </ContextMenuItem>
+                </>
+              )}
+            </ContextMenuContent>
+          </ContextMenu>
         </main>
       </div>
 

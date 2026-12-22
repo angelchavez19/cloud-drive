@@ -91,6 +91,40 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
       page.getByRole("button", { name: "notes-v1.txt", exact: true }),
     ).toBeVisible();
 
+    // 3c. Verify right-click context menus on both an item row and the explorer container
+    await page
+      .locator("tr", { hasText: "notes-v1.txt" })
+      .click({ button: "right" });
+    await expect(
+      page.getByRole("menuitem", { name: "Move to..." }),
+    ).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Rename" })).toBeVisible();
+    await page.getByRole("menuitem", { name: "Move to..." }).click();
+    await expect(
+      page.getByRole("dialog").locator('button[data-depth="1"]', {
+        hasText: "Team Folder",
+      }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    const explorerArea = page.getByTestId("drive-explorer-area");
+    const explorerBox = await explorerArea.boundingBox();
+    expect(explorerBox).not.toBeNull();
+    await explorerArea.click({
+      button: "right",
+      position: {
+        x: 40,
+        y: Math.max(40, Math.floor((explorerBox?.height ?? 300) - 40)),
+      },
+    });
+    await expect(
+      page.getByRole("menuitem", { name: "New folder" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: "Upload files" }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+
     // 4. Open Version History, upload v2, and restore v1
     await page
       .getByRole("button", { name: "Actions for notes-v1.txt" })
