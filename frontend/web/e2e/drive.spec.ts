@@ -168,7 +168,7 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await expect(versionDialog.getByText("Version 3")).toBeVisible();
     await page.keyboard.press("Escape");
 
-    // 5. Share the entire folder with a collaborator by email
+    // 5. Share the entire folder with a collaborator by email (with opt-in email notification)
     await page.getByRole("button", { name: "Actions for Team Folder" }).click();
     await page.getByRole("menuitem", { name: "Share" }).click();
     const folderShareDialog = page.getByRole("dialog");
@@ -178,10 +178,19 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await folderShareDialog.getByLabel("Collaborator role").click();
     await page.getByRole("option", { name: "Editor" }).click();
     await folderShareDialog
-      .getByRole("button", { name: "Share with user" })
+      .getByRole("checkbox", { name: /Notify recipient by email/i })
+      .click();
+    await folderShareDialog
+      .locator("#share-notify-message")
+      .fill("Check out our shared docs");
+    await folderShareDialog
+      .getByRole("button", { name: "Share & send email" })
       .click();
     await expect(
       folderShareDialog.getByText("teammate@example.com"),
+    ).toBeVisible();
+    await expect(
+      folderShareDialog.getByText(/Shared with teammate@example\.com/),
     ).toBeVisible();
     await page.keyboard.press("Escape");
 

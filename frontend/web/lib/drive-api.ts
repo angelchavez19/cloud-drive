@@ -105,6 +105,14 @@ export interface CollaboratorGrant {
   updatedAt: string;
 }
 
+export interface ShareNotificationResult {
+  requested: boolean;
+  status: "not_requested" | "sent" | "simulated" | "failed";
+  provider?: string;
+  shareUrl?: string;
+  detail?: string;
+}
+
 export interface SharedWithMeItem {
   ownerSub: string;
   ownerEmail: string;
@@ -361,14 +369,23 @@ export function grantCollaborator(
   itemId: string,
   email: string,
   role: "viewer" | "editor",
-): Promise<{ collaborator: CollaboratorGrant }> {
-  return driveRequest<{ collaborator: CollaboratorGrant }>(
-    `/api/items/${encodeURIComponent(itemId)}/collaborators`,
-    {
-      method: "POST",
-      body: JSON.stringify({ email, role }),
-    },
-  );
+  options?: { notify?: boolean; message?: string },
+): Promise<{
+  collaborator: CollaboratorGrant;
+  notification?: ShareNotificationResult;
+}> {
+  return driveRequest<{
+    collaborator: CollaboratorGrant;
+    notification?: ShareNotificationResult;
+  }>(`/api/items/${encodeURIComponent(itemId)}/collaborators`, {
+    method: "POST",
+    body: JSON.stringify({
+      email,
+      role,
+      ...(options?.notify ? { notify: true } : {}),
+      ...(options?.message ? { message: options.message } : {}),
+    }),
+  });
 }
 
 export function revokeCollaborator(

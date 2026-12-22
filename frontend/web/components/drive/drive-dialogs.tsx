@@ -9,6 +9,7 @@ import {
   Link2,
   Loader2,
   Lock,
+  Mail,
   RotateCcw,
   Trash2,
   Upload,
@@ -25,6 +26,7 @@ import {
 } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -43,6 +45,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import {
   type CollaboratorGrant,
   completeFileVersionUpload,
@@ -526,6 +529,12 @@ export function ShareDialog({
   // People sharing state
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"viewer" | "editor">("viewer");
+  const [notifyByEmail, setNotifyByEmail] = useState(false);
+  const [inviteMessage, setInviteMessage] = useState("");
+  const [inviteNotice, setInviteNotice] = useState<{
+    tone: "success" | "info" | "warning";
+    text: string;
+  } | null>(null);
   const [inviting, setInviting] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
@@ -564,6 +573,9 @@ export function ShareDialog({
       setCollaborators([]);
       setLinkPassword("");
       setInviteEmail("");
+      setNotifyByEmail(false);
+      setInviteMessage("");
+      setInviteNotice(null);
       setCopiedToken(null);
       setLinkNotice(null);
       setError(null);
@@ -628,17 +640,52 @@ export function ShareDialog({
     if (!item || !inviteEmail.trim()) return;
     setInviting(true);
     setError(null);
+    setInviteNotice(null);
     try {
       const res = await grantCollaborator(
         item.id,
         inviteEmail.trim(),
         inviteRole,
+        {
+          notify: notifyByEmail,
+          message: notifyByEmail
+            ? inviteMessage.trim() || undefined
+            : undefined,
+        },
       );
       setCollaborators((prev) => {
         const filtered = prev.filter((c) => c.email !== res.collaborator.email);
         return [res.collaborator, ...filtered];
       });
       setInviteEmail("");
+      setInviteMessage("");
+
+      const notif = res.notification;
+      if (notif?.requested) {
+        if (notif.status === "sent") {
+          setInviteNotice({
+            tone: "success",
+            text: `Shared with ${res.collaborator.email} and sent an email notification.`,
+          });
+        } else if (notif.status === "simulated") {
+          setInviteNotice({
+            tone: "info",
+            text: `Shared with ${res.collaborator.email}. No SES/SMTP email provider is configured, so the notification was logged on the server.`,
+          });
+        } else {
+          setInviteNotice({
+            tone: "warning",
+            text:
+              notif.detail ||
+              `Shared with ${res.collaborator.email}, but the email notification could not be sent.`,
+          });
+        }
+      } else {
+        setInviteNotice({
+          tone: "success",
+          text: `Shared with ${res.collaborator.email}.`,
+        });
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not share with user.",
@@ -739,6 +786,34 @@ export function ShareDialog({
                   </SelectContent>
                 </Select>
               </div>
+
+              <label
+                htmlFor="share-notify-email"
+                className="flex cursor-pointer items-center gap-2 pt-0.5 text-xs text-muted-foreground select-none"
+              >
+                <Checkbox
+                  id="share-notify-email"
+                  checked={notifyByEmail}
+                  onCheckedChange={(checked) =>
+                    setNotifyByEmail(checked === true)
+                  }
+                />
+                <Mail className="size-3.5 shrink-0" />
+                <span>Notify recipient by email with link</span>
+              </label>
+
+              {notifyByEmail && (
+                <Textarea
+                  id="share-notify-message"
+                  rows={2}
+                  maxLength={500}
+                  placeholder="Add an optional note to include in the email..."
+                  value={inviteMessage}
+                  onChange={(e) => setInviteMessage(e.target.value)}
+                  className="resize-none text-xs"
+                />
+              )}
+
               <Button
                 type="submit"
                 className="w-full"
@@ -749,11 +824,24 @@ export function ShareDialog({
                 ) : (
                   <UserPlus className="size-3.5" />
                 )}
-                Share with user
+                {notifyByEmail ? "Share & send email" : "Share with user"}
               </Button>
             </form>
 
             {error && <FieldError>{error}</FieldError>}
+            {inviteNotice && (
+              <p
+                className={
+                  inviteNotice.tone === "warning"
+                    ? "text-xs text-amber-600 dark:text-amber-400"
+                    : inviteNotice.tone === "info"
+                      ? "text-xs text-muted-foreground"
+                      : "text-xs text-emerald-600 dark:text-emerald-400"
+                }
+              >
+                {inviteNotice.text}
+              </p>
+            )}
 
             <div className="space-y-2">
               <p className="text-xs font-medium text-muted-foreground">

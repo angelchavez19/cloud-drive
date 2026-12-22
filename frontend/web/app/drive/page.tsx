@@ -10,10 +10,18 @@ import {
 } from "@/lib/preferences";
 import { getSessionUser } from "@/lib/session";
 
+type DriveSearchParams = {
+  notice?: string;
+  view?: string;
+  owner?: string;
+  folder?: string;
+  item?: string;
+};
+
 async function DriveContent({
   searchParams,
 }: {
-  searchParams: Promise<{ notice?: string }>;
+  searchParams: Promise<DriveSearchParams>;
 }) {
   const user = await getSessionUser();
   if (!user) {
@@ -24,9 +32,14 @@ async function DriveContent({
   const initialLayout = parseLayoutPref(
     cookieStore.get(PREF_KEYS.layout)?.value,
   );
-  const initialNavView = parseNavViewPref(
-    cookieStore.get(PREF_KEYS.navView)?.value,
+  const explicitView = params.view ? parseNavViewPref(params.view) : undefined;
+  const hasSharedDeepLink = Boolean(
+    params.owner && (params.folder || params.item),
   );
+  const initialNavView = hasSharedDeepLink
+    ? "shared"
+    : (explicitView ??
+      parseNavViewPref(cookieStore.get(PREF_KEYS.navView)?.value));
 
   return (
     <DriveWorkspace
@@ -34,6 +47,17 @@ async function DriveContent({
       initialNotice={params.notice}
       initialLayout={initialLayout}
       initialNavView={initialNavView}
+      lockInitialNavView={Boolean(explicitView || hasSharedDeepLink)}
+      initialSharedFolder={
+        params.owner && params.folder
+          ? { ownerSub: params.owner, folderId: params.folder }
+          : null
+      }
+      initialSharedFile={
+        params.owner && params.item
+          ? { ownerSub: params.owner, itemId: params.item }
+          : null
+      }
     />
   );
 }
@@ -52,7 +76,7 @@ function DriveFallback() {
 export default function DrivePage({
   searchParams,
 }: {
-  searchParams: Promise<{ notice?: string }>;
+  searchParams: Promise<DriveSearchParams>;
 }) {
   return (
     <Suspense fallback={<DriveFallback />}>

@@ -224,11 +224,17 @@ export function DriveWorkspace({
   initialNotice,
   initialLayout = "list",
   initialNavView = "drive",
+  lockInitialNavView = false,
+  initialSharedFolder = null,
+  initialSharedFile = null,
 }: {
   user: AuthUser;
   initialNotice?: string;
   initialLayout?: DriveLayoutPref;
   initialNavView?: DriveNavViewPref;
+  lockInitialNavView?: boolean;
+  initialSharedFolder?: { ownerSub: string; folderId: string } | null;
+  initialSharedFile?: { ownerSub: string; itemId: string } | null;
 }) {
   const [navView, setNavViewState] = useState<DriveNavViewPref>(initialNavView);
   const [currentFolderId, setCurrentFolderId] = useState("root");
@@ -254,20 +260,23 @@ export function DriveWorkspace({
       setLayoutState(parsed);
       saveViewPreference(PREF_KEYS.layout, parsed);
     }
-    const storedNav = readClientPreference(PREF_KEYS.navView);
-    if (storedNav) {
-      const parsed = parseNavViewPref(storedNav);
-      setNavViewState(parsed);
-      saveViewPreference(PREF_KEYS.navView, parsed);
+    if (!lockInitialNavView) {
+      const storedNav = readClientPreference(PREF_KEYS.navView);
+      if (storedNav) {
+        const parsed = parseNavViewPref(storedNav);
+        setNavViewState(parsed);
+        saveViewPreference(PREF_KEYS.navView, parsed);
+      }
     }
-  }, []);
+  }, [lockInitialNavView]);
 
   const [items, setItems] = useState<DriveItem[]>([]);
   const [sharedItems, setSharedItems] = useState<SharedWithMeItem[]>([]);
   const [sharedFolder, setSharedFolder] = useState<{
     ownerSub: string;
     folderId: string;
-  } | null>(null);
+  } | null>(initialSharedFolder);
+  const handledInitialSharedFileRef = useRef(false);
   const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([
     { id: "root", name: "My Drive" },
   ]);
@@ -405,6 +414,35 @@ export function DriveWorkspace({
   useEffect(() => {
     void loadItems();
   }, [loadItems]);
+
+  // Open a deep-linked shared file preview once Shared with me finishes loading.
+  useEffect(() => {
+    if (
+      !initialSharedFile ||
+      handledInitialSharedFileRef.current ||
+      loading ||
+      navView !== "shared"
+    ) {
+      return;
+    }
+    const match = sharedItems.find(
+      (entry) =>
+        entry.ownerSub === initialSharedFile.ownerSub &&
+        entry.item.id === initialSharedFile.itemId,
+    );
+    handledInitialSharedFileRef.current = true;
+    if (match) {
+      if (match.item.type === "FOLDER") {
+        setSharedFolder({
+          ownerSub: match.ownerSub,
+          folderId: match.item.id,
+        });
+      } else {
+        setPreviewSharedOwner(match.ownerSub);
+        setPreviewTarget(match.item);
+      }
+    }
+  }, [initialSharedFile, loading, navView, sharedItems]);
 
   // Lightly poll for newly generated thumbnails while any visible item is PENDING.
   useEffect(() => {
