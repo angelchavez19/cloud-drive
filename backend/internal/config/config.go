@@ -45,6 +45,15 @@ type Config struct {
 	// Asynchronous thumbnail pipeline (SQS)
 	SQSThumbnailQueueURL    string
 	ThumbnailMaxSourceBytes int64
+
+	// Outbound email notifications (Amazon SES or SMTP)
+	SESFromEmail  string
+	SESEndpoint   string
+	SMTPHost      string
+	SMTPPort      string
+	SMTPUsername  string
+	SMTPPassword  string
+	SMTPFromEmail string
 }
 
 // LoadDotEnv loads KEY=VALUE pairs from a .env file if it exists without
@@ -119,13 +128,14 @@ func Load() Config {
 	}
 	dynamoEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("DYNAMODB_ENDPOINT")))
 	sqsQueueURL := strings.TrimSpace(os.Getenv("SQS_THUMBNAIL_QUEUE_URL"))
+	sesEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("SES_ENDPOINT")))
 
 	awsAccessKey := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
 	awsSecretKey := strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
 	awsSessionToken := strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
 
 	// LocalStack accepts dummy credentials when none are explicitly configured.
-	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "" || isLocalEndpoint(sqsQueueURL)) && awsAccessKey == "" && awsSecretKey == "" {
+	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "" || sesEndpoint != "" || isLocalEndpoint(sqsQueueURL)) && awsAccessKey == "" && awsSecretKey == "" {
 		awsAccessKey = "test"
 		awsSecretKey = "test"
 	}
@@ -184,6 +194,13 @@ func Load() Config {
 		MultipartPartSizeBytes:  multipartPartSize,
 		SQSThumbnailQueueURL:    sqsQueueURL,
 		ThumbnailMaxSourceBytes: thumbnailMaxSourceBytes,
+		SESFromEmail:            strings.TrimSpace(os.Getenv("SES_FROM_EMAIL")),
+		SESEndpoint:             sesEndpoint,
+		SMTPHost:                strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:                getEnvDefault("SMTP_PORT", "587"),
+		SMTPUsername:            strings.TrimSpace(os.Getenv("SMTP_USERNAME")),
+		SMTPPassword:            strings.TrimSpace(os.Getenv("SMTP_PASSWORD")),
+		SMTPFromEmail:           strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
 	}
 }
 
