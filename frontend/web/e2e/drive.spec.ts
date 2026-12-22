@@ -85,9 +85,8 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await folderShareDialog
       .getByPlaceholder("colleague@example.com")
       .fill("teammate@example.com");
-    await folderShareDialog
-      .getByLabel("Collaborator role")
-      .selectOption("editor");
+    await folderShareDialog.getByLabel("Collaborator role").click();
+    await page.getByRole("option", { name: "Editor" }).click();
     await folderShareDialog
       .getByRole("button", { name: "Share with user" })
       .click();
@@ -119,10 +118,11 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await anonPage.goto(shareUrl);
     await expect(anonPage.getByText("password-protected")).toBeVisible();
 
-    // Wrong password rejected
+    // Wrong password rejected and clears password input
     await anonPage.locator("#unlock-share-password").fill("WrongPass");
     await anonPage.getByRole("button", { name: "Unlock file" }).click();
     await expect(anonPage.getByText(/incorrect|invalid/i)).toBeVisible();
+    await expect(anonPage.locator("#unlock-share-password")).toHaveValue("");
 
     // Correct password unlocks text preview (showing restored v1 content!)
     await anonPage.locator("#unlock-share-password").fill("Playwright#2026");
@@ -265,7 +265,8 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await shareDialog
       .getByPlaceholder("colleague@example.com")
       .fill(collabEmail);
-    await shareDialog.getByLabel("Collaborator role").selectOption("editor");
+    await shareDialog.getByLabel("Collaborator role").click();
+    await ownerPage.getByRole("option", { name: "Editor" }).click();
     await shareDialog.getByRole("button", { name: "Share with user" }).click();
     await expect(shareDialog.getByText(collabEmail)).toBeVisible();
     await ownerCtx.close();
