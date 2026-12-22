@@ -225,23 +225,29 @@ export function RenameDialog({
 }
 
 export function MoveDialog({
-  item,
+  items,
   onOpenChange,
   onMove,
 }: {
-  item: DriveItem | null;
+  items: DriveItem[];
   onOpenChange: (open: boolean) => void;
-  onMove: (item: DriveItem, destinationFolderId: string) => Promise<void>;
+  onMove: (
+    items: DriveItem[],
+    destinationFolderId: string,
+    destinationName: string,
+  ) => Promise<void>;
 }) {
   const [folders, setFolders] = useState<DriveItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [selectedId, setSelectedId] = useState("root");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const open = items.length > 0;
+  const firstParentId = items[0]?.parentId || "root";
 
   useEffect(() => {
-    if (!item) return;
-    setSelectedId(item.parentId || "root");
+    if (!open) return;
+    setSelectedId(firstParentId);
     setError(null);
     setLoading(true);
     listDriveFolders()
@@ -252,12 +258,16 @@ export function MoveDialog({
         ),
       )
       .finally(() => setLoading(false));
-  }, [item]);
+  }, [open, firstParentId]);
 
-  // Exclude the folder itself and any direct/nested children to avoid circular moves.
+  // Exclude selected folders and any direct/nested children to avoid circular moves.
   const excludedIds = new Set<string>();
-  if (item?.type === "FOLDER") {
-    excludedIds.add(item.id);
+  for (const item of items) {
+    if (item.type === "FOLDER") {
+      excludedIds.add(item.id);
+    }
+  }
+  if (excludedIds.size > 0) {
     let added = true;
     while (added) {
       added = false;
@@ -272,11 +282,15 @@ export function MoveDialog({
   const availableFolders = folders.filter((f) => !excludedIds.has(f.id));
 
   async function handleSubmit() {
-    if (!item) return;
+    if (items.length === 0) return;
     setSubmitting(true);
     setError(null);
     try {
-      await onMove(item, selectedId);
+      const destName =
+        selectedId === "root"
+          ? "My Drive"
+          : (folders.find((f) => f.id === selectedId)?.name ?? "folder");
+      await onMove(items, selectedId, destName);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not move item.");
@@ -286,10 +300,14 @@ export function MoveDialog({
   }
 
   return (
-    <Dialog open={Boolean(item)} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Move &ldquo;{item?.name}&rdquo;</DialogTitle>
+          <DialogTitle>
+            {items.length === 1
+              ? `Move "${items[0]?.name}"`
+              : `Move ${items.length} items`}
+          </DialogTitle>
           <DialogDescription>Choose a destination folder.</DialogDescription>
         </DialogHeader>
 
@@ -346,7 +364,10 @@ export function MoveDialog({
             type="button"
             onClick={handleSubmit}
             disabled={
-              submitting || loading || selectedId === (item?.parentId || "root")
+              submitting ||
+              loading ||
+              items.length === 0 ||
+              items.every((it) => (it.parentId || "root") === selectedId)
             }
           >
             {submitting && <Loader2 className="animate-spin" />}

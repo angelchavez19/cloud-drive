@@ -115,6 +115,8 @@ import {
   saveViewPreference,
 } from "@/lib/preferences";
 
+const INTERNAL_DRAG_MIME = "application/x-clouddrive-items";
+
 const NOTICE_MESSAGES: Record<string, string> = {
   password_created:
     "Password created! You can now sign in with either your email & password or Google.",
@@ -266,7 +268,7 @@ export function DriveWorkspace({
   const [renameSharedOwner, setRenameSharedOwner] = useState<string | null>(
     null,
   );
-  const [moveTarget, setMoveTarget] = useState<DriveItem | null>(null);
+  const [moveTargets, setMoveTargets] = useState<DriveItem[]>([]);
   const [shareTarget, setShareTarget] = useState<DriveItem | null>(null);
   const [versionTarget, setVersionTarget] = useState<DriveItem | null>(null);
   const [previewTarget, setPreviewTarget] = useState<DriveItem | null>(null);
@@ -280,8 +282,11 @@ export function DriveWorkspace({
     onConfirm: () => Promise<void>;
   } | null>(null);
 
-  // Drag & drop + Upload queue
+  // Drag & drop (external uploads + internal move to folders/breadcrumbs)
   const [isDragging, setIsDragging] = useState(false);
+  const [draggedItemIds, setDraggedItemIds] = useState<string[]>([]);
+  const draggedItemIdsRef = useRef<string[]>([]);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [uploads, setUploads] = useState<UploadTask[]>([]);
   const [failedThumbIds, setFailedThumbIds] = useState<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -525,7 +530,19 @@ export function DriveWorkspace({
     e.target.value = "";
   }
 
+  function isExternalFileDrag(e: DragEvent): boolean {
+    if (draggedItemIdsRef.current.length > 0 || draggedItemIds.length > 0) {
+      return false;
+    }
+    const types = Array.from(e.dataTransfer.types || []);
+    if (types.includes(INTERNAL_DRAG_MIME)) return false;
+    return types.includes("Files");
+  }
+
   function handleDragOver(e: DragEvent) {
+    if (!isExternalFileDrag(e)) {
+      return;
+    }
     e.preventDefault();
     if (navView !== "trash") {
       setIsDragging(true);
@@ -539,11 +556,149 @@ export function DriveWorkspace({
   }
 
   function handleDrop(e: DragEvent) {
+    if (!isExternalFileDrag(e)) {
+      return;
+    }
     e.preventDefault();
     setIsDragging(false);
     if (navView === "trash") return;
     if (e.dataTransfer.files?.length) {
       void handleUploadFiles(e.dataTransfer.files);
+    }
+  }
+
+  const handleMoveItems = useCallback(
+    async (
+      movingItems: DriveItem[],
+      destinationFolderId: string,
+      destinationName?: string,
+    ) => {
+      const movable = movingItems.filter(
+        (it) =>
+          it.id !== destinationFolderId && it.parentId !== destinationFolderId,
+      );
+      if (movable.length === 0) return;
+
+      setErrorBanner(null);
+      try {
+        await Promise.all(
+          movable.map((it) =>
+            updateDriveItem(it.id, { parentId: destinationFolderId }),
+          ),
+        );
+        const targetLabel = destinationName ? ` to "${destinationName}"` : "";
+        setStatusBanner(
+          movable.length === 1
+            ? `Moved "${movable[0].name}"${targetLabel}.`
+            : `Moved ${movable.length} items${targetLabel}.`,
+        );
+        setSelectedIds(new Set());
+        await refreshAll();
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : "Could not move item.",
+        );
+      }
+    },
+    [refreshAll],
+  );
+
+  function extractDraggedItems(e: DragEvent): DriveItem[] {
+    let ids =
+      draggedItemIdsRef.current.length > 0
+        ? draggedItemIdsRef.current
+        : draggedItemIds;
+    if (ids.length === 0) {
+      const raw = e.dataTransfer.getData(INTERNAL_DRAG_MIME);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            ids = parsed.filter((x): x is string => typeof x === "string");
+          }
+        } catch {
+          // Ignore invalid drag payload
+        }
+      }
+    }
+    const idSet = new Set(ids);
+    return items.filter((it) => idSet.has(it.id));
+  }
+
+  function handleItemDragStart(e: DragEvent, item: DriveItem) {
+    if (navView === "trash") return;
+    const ids = selectedIds.has(item.id) ? Array.from(selectedIds) : [item.id];
+    draggedItemIdsRef.current = ids;
+    setDraggedItemIds(ids);
+    setIsDragging(false);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(ids));
+    e.dataTransfer.setData("text/plain", item.name);
+  }
+
+  function handleItemDragEnd() {
+    draggedItemIdsRef.current = [];
+    setDraggedItemIds([]);
+    setDropTargetId(null);
+    setIsDragging(false);
+  }
+
+  function canDropIntoFolder(targetFolderId: string): boolean {
+    const activeIds =
+      draggedItemIdsRef.current.length > 0
+        ? draggedItemIdsRef.current
+        : draggedItemIds;
+    if (activeIds.length === 0) return false;
+    return activeIds.some((id) => {
+      const it = items.find((entry) => entry.id === id);
+      return it && it.id !== targetFolderId && it.parentId !== targetFolderId;
+    });
+  }
+
+  function handleFolderDragOver(
+    e: DragEvent,
+    targetFolderId: string,
+    highlightKey: string,
+  ) {
+    if (!canDropIntoFolder(targetFolderId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "move";
+    if (dropTargetId !== highlightKey) {
+      setDropTargetId(highlightKey);
+    }
+  }
+
+  function handleFolderDragLeave(e: DragEvent, highlightKey: string) {
+    if (
+      dropTargetId === highlightKey &&
+      !e.currentTarget.contains(e.relatedTarget as Node | null)
+    ) {
+      setDropTargetId(null);
+    }
+  }
+
+  function handleFolderDrop(
+    e: DragEvent,
+    targetFolderId: string,
+    targetName: string,
+  ) {
+    if (
+      draggedItemIdsRef.current.length === 0 &&
+      draggedItemIds.length === 0 &&
+      !e.dataTransfer.types.includes(INTERNAL_DRAG_MIME)
+    ) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const moving = extractDraggedItems(e);
+    draggedItemIdsRef.current = [];
+    setDraggedItemIds([]);
+    setDropTargetId(null);
+    setIsDragging(false);
+    if (moving.length > 0) {
+      void handleMoveItems(moving, targetFolderId, targetName);
     }
   }
 
@@ -852,6 +1007,12 @@ export function DriveWorkspace({
                 active={navView === "drive" && !debouncedSearch}
                 icon={<HardDrive className="size-4" />}
                 label="My Drive"
+                isDropTarget={dropTargetId === "sidebar:root"}
+                onDragOver={(e) =>
+                  handleFolderDragOver(e, "root", "sidebar:root")
+                }
+                onDragLeave={(e) => handleFolderDragLeave(e, "sidebar:root")}
+                onDrop={(e) => handleFolderDrop(e, "root", "My Drive")}
                 onClick={() => {
                   setNavView("drive");
                   setCurrentFolderId("root");
@@ -1057,6 +1218,23 @@ export function DriveWorkspace({
                         ) : (
                           <button
                             type="button"
+                            onDragOver={(e) => {
+                              if (navView === "drive") {
+                                handleFolderDragOver(
+                                  e,
+                                  crumb.id,
+                                  `crumb:${crumb.id}`,
+                                );
+                              }
+                            }}
+                            onDragLeave={(e) =>
+                              handleFolderDragLeave(e, `crumb:${crumb.id}`)
+                            }
+                            onDrop={(e) => {
+                              if (navView === "drive") {
+                                handleFolderDrop(e, crumb.id, crumb.name);
+                              }
+                            }}
                             onClick={() => {
                               if (navView === "shared") {
                                 if (crumb.id === "shared-root") {
@@ -1073,7 +1251,11 @@ export function DriveWorkspace({
                                 setCurrentFolderId(crumb.id);
                               }
                             }}
-                            className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            className={cn(
+                              "rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+                              dropTargetId === `crumb:${crumb.id}` &&
+                                "bg-primary/15 text-primary ring-2 ring-primary",
+                            )}
                           >
                             {crumb.name}
                           </button>
@@ -1117,18 +1299,33 @@ export function DriveWorkspace({
                         </Button>
                       </>
                     ) : (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="text-destructive hover:text-destructive"
-                        onClick={() =>
-                          void handleTrashItems(Array.from(selectedIds))
-                        }
-                      >
-                        <Trash2 className="size-3.5" />
-                        Move to trash
-                      </Button>
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setMoveTargets(
+                              items.filter((it) => selectedIds.has(it.id)),
+                            )
+                          }
+                        >
+                          <FolderInput className="size-3.5" />
+                          Move to...
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
+                          onClick={() =>
+                            void handleTrashItems(Array.from(selectedIds))
+                          }
+                        >
+                          <Trash2 className="size-3.5" />
+                          Move to trash
+                        </Button>
+                      </>
                     )}
                   </div>
                 )}
@@ -1371,143 +1568,214 @@ export function DriveWorkspace({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {items.map((item) => (
-                      <TableRow
-                        key={item.id}
-                        data-state={
-                          selectedIds.has(item.id) ? "selected" : undefined
-                        }
-                      >
-                        <TableCell>
-                          <Checkbox
-                            checked={selectedIds.has(item.id)}
-                            onCheckedChange={() => toggleSelect(item.id)}
-                            aria-label={`Select ${item.name}`}
-                          />
-                        </TableCell>
-                        <TableCell>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenItem(item)}
-                            className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
-                          >
-                            <ItemIcon item={item} className="size-4 shrink-0" />
-                            <span className="truncate">{item.name}</span>
-                          </button>
-                        </TableCell>
-                        <TableCell className="hidden text-muted-foreground sm:table-cell">
-                          {formatDate(item.updatedAt)}
-                        </TableCell>
-                        <TableCell className="hidden text-muted-foreground md:table-cell">
-                          {item.type === "FOLDER"
-                            ? "—"
-                            : formatBytes(item.size)}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <ItemActionsMenu
-                            item={item}
-                            isTrash={navView === "trash"}
-                            onPreview={() => setPreviewTarget(item)}
-                            onDownload={() => void handleDownload(item)}
-                            onShare={() => setShareTarget(item)}
-                            onVersions={() => setVersionTarget(item)}
-                            onRename={() => setRenameTarget(item)}
-                            onMove={() => setMoveTarget(item)}
-                            onTrash={() => void handleTrashItems([item.id])}
-                            onRestore={() => void handleRestoreItems([item.id])}
-                            onDeleteForever={() =>
-                              promptPermanentDelete([item.id], item.name)
+                    {items.map((item) => {
+                      const isFolder = item.type === "FOLDER";
+                      const isItemDragging = draggedItemIds.includes(item.id);
+                      const isFolderDropTarget =
+                        isFolder && dropTargetId === `folder:${item.id}`;
+                      return (
+                        <TableRow
+                          key={item.id}
+                          draggable={navView !== "trash"}
+                          onDragStart={(e) => handleItemDragStart(e, item)}
+                          onDragEnd={handleItemDragEnd}
+                          onDragOver={(e) => {
+                            if (isFolder) {
+                              handleFolderDragOver(
+                                e,
+                                item.id,
+                                `folder:${item.id}`,
+                              );
                             }
-                          />
-                        </TableCell>
-                      </TableRow>
-                    ))}
+                          }}
+                          onDragLeave={(e) => {
+                            if (isFolder) {
+                              handleFolderDragLeave(e, `folder:${item.id}`);
+                            }
+                          }}
+                          onDrop={(e) => {
+                            if (isFolder) {
+                              handleFolderDrop(e, item.id, item.name);
+                            }
+                          }}
+                          data-state={
+                            selectedIds.has(item.id) ? "selected" : undefined
+                          }
+                          className={cn(
+                            navView !== "trash" &&
+                              "cursor-grab active:cursor-grabbing",
+                            isItemDragging && "opacity-50",
+                            isFolderDropTarget &&
+                              "bg-primary/10 ring-2 ring-inset ring-primary",
+                          )}
+                        >
+                          <TableCell>
+                            <Checkbox
+                              checked={selectedIds.has(item.id)}
+                              onCheckedChange={() => toggleSelect(item.id)}
+                              aria-label={`Select ${item.name}`}
+                            />
+                          </TableCell>
+                          <TableCell>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenItem(item)}
+                              className="flex max-w-xs items-center gap-2.5 text-left font-medium hover:underline sm:max-w-md"
+                            >
+                              <ItemIcon
+                                item={item}
+                                className="size-4 shrink-0"
+                              />
+                              <span className="truncate">{item.name}</span>
+                            </button>
+                          </TableCell>
+                          <TableCell className="hidden text-muted-foreground sm:table-cell">
+                            {formatDate(item.updatedAt)}
+                          </TableCell>
+                          <TableCell className="hidden text-muted-foreground md:table-cell">
+                            {item.type === "FOLDER"
+                              ? "—"
+                              : formatBytes(item.size)}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <ItemActionsMenu
+                              item={item}
+                              isTrash={navView === "trash"}
+                              onPreview={() => setPreviewTarget(item)}
+                              onDownload={() => void handleDownload(item)}
+                              onShare={() => setShareTarget(item)}
+                              onVersions={() => setVersionTarget(item)}
+                              onRename={() => setRenameTarget(item)}
+                              onMove={() => setMoveTargets([item])}
+                              onTrash={() => void handleTrashItems([item.id])}
+                              onRestore={() =>
+                                void handleRestoreItems([item.id])
+                              }
+                              onDeleteForever={() =>
+                                promptPermanentDelete([item.id], item.name)
+                              }
+                            />
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               </div>
             ) : (
-              <div className="grid shrink-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-                {items.map((item) => (
-                  <div
-                    key={item.id}
-                    className={cn(
-                      "group flex flex-col justify-between gap-3 rounded-xl border bg-background p-3 transition-colors hover:border-primary/40",
-                      selectedIds.has(item.id) && "border-primary bg-primary/5",
-                    )}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <Checkbox
-                        checked={selectedIds.has(item.id)}
-                        onCheckedChange={() => toggleSelect(item.id)}
-                        aria-label={`Select ${item.name}`}
-                      />
-                      <ItemActionsMenu
-                        item={item}
-                        isTrash={navView === "trash"}
-                        onPreview={() => setPreviewTarget(item)}
-                        onDownload={() => void handleDownload(item)}
-                        onShare={() => setShareTarget(item)}
-                        onVersions={() => setVersionTarget(item)}
-                        onRename={() => setRenameTarget(item)}
-                        onMove={() => setMoveTarget(item)}
-                        onTrash={() => void handleTrashItems([item.id])}
-                        onRestore={() => void handleRestoreItems([item.id])}
-                        onDeleteForever={() =>
-                          promptPermanentDelete([item.id], item.name)
+              <ul className="grid shrink-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+                {items.map((item) => {
+                  const isFolder = item.type === "FOLDER";
+                  const isItemDragging = draggedItemIds.includes(item.id);
+                  const isFolderDropTarget =
+                    isFolder && dropTargetId === `folder:${item.id}`;
+                  return (
+                    <li
+                      key={item.id}
+                      draggable={navView !== "trash"}
+                      onDragStart={(e) => handleItemDragStart(e, item)}
+                      onDragEnd={handleItemDragEnd}
+                      onDragOver={(e) => {
+                        if (isFolder) {
+                          handleFolderDragOver(e, item.id, `folder:${item.id}`);
                         }
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenItem(item)}
-                      className="flex flex-col items-start gap-2.5 text-left"
+                      }}
+                      onDragLeave={(e) => {
+                        if (isFolder) {
+                          handleFolderDragLeave(e, `folder:${item.id}`);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (isFolder) {
+                          handleFolderDrop(e, item.id, item.name);
+                        }
+                      }}
+                      className={cn(
+                        "group flex flex-col justify-between gap-3 rounded-xl border bg-background p-3 transition-colors hover:border-primary/40",
+                        navView !== "trash" &&
+                          "cursor-grab active:cursor-grabbing",
+                        selectedIds.has(item.id) &&
+                          "border-primary bg-primary/5",
+                        isItemDragging && "opacity-50",
+                        isFolderDropTarget &&
+                          "border-primary bg-primary/10 ring-2 ring-primary",
+                      )}
                     >
-                      <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-lg bg-muted/50">
-                        {item.type === "FILE" &&
-                        item.thumbnailUrl &&
-                        !failedThumbIds.has(item.id) ? (
-                          // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
-                          <img
-                            src={item.thumbnailUrl}
-                            alt={item.name}
-                            loading="lazy"
-                            onError={() =>
-                              setFailedThumbIds((prev) => {
-                                const next = new Set(prev);
-                                next.add(item.id);
-                                return next;
-                              })
-                            }
-                            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                          />
-                        ) : (
-                          <>
-                            <ItemIcon item={item} className="size-10" />
-                            {item.thumbnailStatus === "PENDING" && (
-                              <span
-                                title="Generating thumbnail"
-                                className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
-                              >
-                                <Loader2 className="size-3 animate-spin" />
-                              </span>
-                            )}
-                          </>
-                        )}
+                      <div className="flex items-start justify-between gap-2">
+                        <Checkbox
+                          checked={selectedIds.has(item.id)}
+                          onCheckedChange={() => toggleSelect(item.id)}
+                          aria-label={`Select ${item.name}`}
+                        />
+                        <ItemActionsMenu
+                          item={item}
+                          isTrash={navView === "trash"}
+                          onPreview={() => setPreviewTarget(item)}
+                          onDownload={() => void handleDownload(item)}
+                          onShare={() => setShareTarget(item)}
+                          onVersions={() => setVersionTarget(item)}
+                          onRename={() => setRenameTarget(item)}
+                          onMove={() => setMoveTargets([item])}
+                          onTrash={() => void handleTrashItems([item.id])}
+                          onRestore={() => void handleRestoreItems([item.id])}
+                          onDeleteForever={() =>
+                            promptPermanentDelete([item.id], item.name)
+                          }
+                        />
                       </div>
-                      <div className="w-full space-y-0.5">
-                        <p className="truncate text-sm font-medium">
-                          {item.name}
-                        </p>
-                        <p className="text-xs text-muted-foreground">
-                          {item.type === "FOLDER"
-                            ? "Folder"
-                            : formatBytes(item.size)}
-                        </p>
-                      </div>
-                    </button>
-                  </div>
-                ))}
-              </div>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenItem(item)}
+                        className="flex flex-col items-start gap-2.5 text-left"
+                      >
+                        <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-lg bg-muted/50">
+                          {item.type === "FILE" &&
+                          item.thumbnailUrl &&
+                          !failedThumbIds.has(item.id) ? (
+                            // biome-ignore lint/performance/noImgElement: short-lived presigned S3 thumbnail URL
+                            <img
+                              src={item.thumbnailUrl}
+                              alt={item.name}
+                              draggable={false}
+                              loading="lazy"
+                              onError={() =>
+                                setFailedThumbIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(item.id);
+                                  return next;
+                                })
+                              }
+                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                            />
+                          ) : (
+                            <>
+                              <ItemIcon item={item} className="size-10" />
+                              {item.thumbnailStatus === "PENDING" && (
+                                <span
+                                  title="Generating thumbnail"
+                                  className="absolute right-1.5 bottom-1.5 rounded-full bg-background/80 p-1 text-muted-foreground shadow-xs"
+                                >
+                                  <Loader2 className="size-3 animate-spin" />
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                        <div className="w-full space-y-0.5">
+                          <p className="truncate text-sm font-medium">
+                            {item.name}
+                          </p>
+                          <p className="text-xs text-muted-foreground">
+                            {item.type === "FOLDER"
+                              ? "Folder"
+                              : formatBytes(item.size)}
+                          </p>
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
           </div>
         </main>
@@ -1615,15 +1883,11 @@ export function DriveWorkspace({
       />
 
       <MoveDialog
-        item={moveTarget}
+        items={moveTargets}
         onOpenChange={(open) => {
-          if (!open) setMoveTarget(null);
+          if (!open) setMoveTargets([]);
         }}
-        onMove={async (item, destinationFolderId) => {
-          await updateDriveItem(item.id, { parentId: destinationFolderId });
-          setStatusBanner(`Moved "${item.name}".`);
-          await refreshAll();
-        }}
+        onMove={handleMoveItems}
       />
 
       <FilePreviewDialog
@@ -1675,22 +1939,34 @@ function SidebarButton({
   active,
   icon,
   label,
+  isDropTarget,
+  onDragOver,
+  onDragLeave,
+  onDrop,
   onClick,
 }: {
   active: boolean;
   icon: React.ReactNode;
   label: string;
+  isDropTarget?: boolean;
+  onDragOver?: (e: DragEvent) => void;
+  onDragLeave?: (e: DragEvent) => void;
+  onDrop?: (e: DragEvent) => void;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
       className={cn(
         "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
         active
           ? "bg-primary/10 text-primary"
           : "text-muted-foreground hover:bg-muted hover:text-foreground",
+        isDropTarget && "bg-primary/15 text-primary ring-2 ring-primary",
       )}
     >
       {icon}
@@ -1778,7 +2054,7 @@ function ItemActionsMenu({
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={onMove}>
               <FolderInput />
-              Move
+              Move to...
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onTrash}>

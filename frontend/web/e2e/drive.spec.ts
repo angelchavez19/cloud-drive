@@ -57,6 +57,40 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
       page.getByRole("button", { name: "notes-v1.txt", exact: true }),
     ).toBeVisible();
 
+    // 3b. Drag notes-v1.txt into Team Folder, navigate inside, then drag onto My Drive breadcrumb to move back
+    await page
+      .locator("tr", { hasText: "notes-v1.txt" })
+      .dragTo(page.locator("tr", { hasText: "Team Folder" }));
+    await expect(
+      page.getByText(/Moved "notes-v1.txt" to "Team Folder"/),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "notes-v1.txt", exact: true }),
+    ).not.toBeVisible();
+
+    await page
+      .getByRole("button", { name: "Team Folder", exact: true })
+      .click();
+    await expect(
+      page.getByRole("button", { name: "notes-v1.txt", exact: true }),
+    ).toBeVisible();
+
+    await page
+      .locator("tr", { hasText: "notes-v1.txt" })
+      .dragTo(
+        page.getByLabel("Breadcrumb").getByRole("button", { name: "My Drive" }),
+      );
+    await expect(
+      page.getByText(/Moved "notes-v1.txt" to "My Drive"/),
+    ).toBeVisible();
+    await page
+      .getByLabel("Breadcrumb")
+      .getByRole("button", { name: "My Drive" })
+      .click();
+    await expect(
+      page.getByRole("button", { name: "notes-v1.txt", exact: true }),
+    ).toBeVisible();
+
     // 4. Open Version History, upload v2, and restore v1
     await page
       .getByRole("button", { name: "Actions for notes-v1.txt" })
