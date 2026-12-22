@@ -1,15 +1,17 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/smtp"
 	"strings"
 	"testing"
+
+	mail "github.com/wneessen/go-mail"
 
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
@@ -94,24 +96,32 @@ func TestMailerSendsViaSESv2(t *testing.T) {
 	}
 }
 
-func TestMailerSendsViaSMTP(t *testing.T) {
+func TestMailerSendsViaGoMailSMTP(t *testing.T) {
 	cfg := config.Config{
 		SMTPHost:      "smtp.example.com",
-		SMTPPort:      "587",
+		SMTPPort:      "465",
 		SMTPUsername:  "user",
 		SMTPPassword:  "pass",
 		SMTPFromEmail: "drive@example.com",
+		SMTPTLSPolicy: "auto",
 	}
 	mailer := NewMailer(cfg, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	var gotAddr, gotFrom string
-	var gotTo []string
-	var gotMsg string
-	mailer.sendSMTP = func(addr string, _ smtp.Auth, from string, to []string, msg []byte) error {
-		gotAddr = addr
-		gotFrom = from
-		gotTo = to
-		gotMsg = string(msg)
+	var gotHost string
+	var gotRawMIME string
+	var gotClientOpts int
+	mailer.sendGoMail = func(_ context.Context, host string, opts []mail.Option, msg *mail.Msg) error {
+		gotHost = host
+		gotClientOpts = len(opts)
+		// Validate that go-mail accepts all generated options cleanly.
+		if _, err := mail.NewClient(host, opts...); err != nil {
+			return err
+		}
+		var buf bytes.Buffer
+		if _, err := msg.WriteTo(&buf); err != nil {
+			return err
+		}
+		gotRawMIME = buf.String()
 		return nil
 	}
 
@@ -122,6 +132,7 @@ func TestMailerSendsViaSMTP(t *testing.T) {
 		ItemType:       "FILE",
 		Role:           "editor",
 		ShareURL:       "http://localhost:3000/drive?view=shared&owner=u1&item=f2",
+		Message:        "Take a look!",
 	})
 	if err != nil {
 		t.Fatalf("SMTP SendShareEmail failed: %v", err)
@@ -129,16 +140,28 @@ func TestMailerSendsViaSMTP(t *testing.T) {
 	if res.Provider != "smtp" || res.Simulated {
 		t.Fatalf("unexpected SMTP result: %+v", res)
 	}
-	if gotAddr != "smtp.example.com:587" || gotFrom != "drive@example.com" || len(gotTo) != 1 || gotTo[0] != "teammate@example.com" {
-		t.Fatalf("unexpected SMTP envelope: addr=%s from=%s to=%v", gotAddr, gotFrom, gotTo)
+	if gotHost != "smtp.example.com" || gotClientOpts == 0 {
+		t.Fatalf("unexpected go-mail host/opts: host=%s opts=%d", gotHost, gotClientOpts)
 	}
-	if !strings.Contains(gotMsg, "http://localhost:3000/drive?view=shared&owner=u1&item=f2") {
-		t.Fatalf("SMTP body missing share link: %s", gotMsg)
+	for _, want := range []string{
+		"From: <drive@example.com>",
+		"To: <teammate@example.com>",
+		"Reply-To: <owner@example.com>",
+		"multipart/alternative",
+		"http://localhost:3000/drive?view=3Dshared&owner=3Du1&item=3Df2",
+		"Take a look!",
+	} {
+		if !strings.Contains(gotRawMIME, want) {
+			t.Fatalf("go-mail MIME missing %q:\n%s", want, gotRawMIME)
+		}
 	}
 }
 
 func TestMailerFallsBackToSimulatedLogWhenUnconfigured(t *testing.T) {
 	mailer := NewMailer(config.Config{}, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if mailer.HasRealProvider() {
+		t.Fatalf("expected HasRealProvider=false when unconfigured")
+	}
 	res, err := mailer.SendShareEmail(context.Background(), ShareEmail{
 		RecipientEmail: "teammate@example.com",
 		OwnerEmail:     "owner@example.com",

@@ -46,14 +46,16 @@ type Config struct {
 	SQSThumbnailQueueURL    string
 	ThumbnailMaxSourceBytes int64
 
-	// Outbound email notifications (Amazon SES or SMTP)
-	SESFromEmail  string
-	SESEndpoint   string
-	SMTPHost      string
-	SMTPPort      string
-	SMTPUsername  string
-	SMTPPassword  string
-	SMTPFromEmail string
+	// Outbound email notifications (Amazon SES or SMTP + optional SQS queue)
+	SQSEmailQueueURL string
+	SESFromEmail     string
+	SESEndpoint      string
+	SMTPHost         string
+	SMTPPort         string
+	SMTPUsername     string
+	SMTPPassword     string
+	SMTPFromEmail    string
+	SMTPTLSPolicy    string
 }
 
 // LoadDotEnv loads KEY=VALUE pairs from a .env file if it exists without
@@ -128,6 +130,7 @@ func Load() Config {
 	}
 	dynamoEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("DYNAMODB_ENDPOINT")))
 	sqsQueueURL := strings.TrimSpace(os.Getenv("SQS_THUMBNAIL_QUEUE_URL"))
+	sqsEmailQueueURL := strings.TrimSpace(os.Getenv("SQS_EMAIL_QUEUE_URL"))
 	sesEndpoint := stripTrailingSlash(strings.TrimSpace(os.Getenv("SES_ENDPOINT")))
 
 	awsAccessKey := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
@@ -135,7 +138,7 @@ func Load() Config {
 	awsSessionToken := strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
 
 	// LocalStack accepts dummy credentials when none are explicitly configured.
-	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "" || sesEndpoint != "" || isLocalEndpoint(sqsQueueURL)) && awsAccessKey == "" && awsSecretKey == "" {
+	if (cognitoEndpoint != "" || s3Endpoint != "" || dynamoEndpoint != "" || sesEndpoint != "" || isLocalEndpoint(sqsQueueURL) || isLocalEndpoint(sqsEmailQueueURL)) && awsAccessKey == "" && awsSecretKey == "" {
 		awsAccessKey = "test"
 		awsSecretKey = "test"
 	}
@@ -194,6 +197,7 @@ func Load() Config {
 		MultipartPartSizeBytes:  multipartPartSize,
 		SQSThumbnailQueueURL:    sqsQueueURL,
 		ThumbnailMaxSourceBytes: thumbnailMaxSourceBytes,
+		SQSEmailQueueURL:        sqsEmailQueueURL,
 		SESFromEmail:            strings.TrimSpace(os.Getenv("SES_FROM_EMAIL")),
 		SESEndpoint:             sesEndpoint,
 		SMTPHost:                strings.TrimSpace(os.Getenv("SMTP_HOST")),
@@ -201,6 +205,7 @@ func Load() Config {
 		SMTPUsername:            strings.TrimSpace(os.Getenv("SMTP_USERNAME")),
 		SMTPPassword:            strings.TrimSpace(os.Getenv("SMTP_PASSWORD")),
 		SMTPFromEmail:           strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
+		SMTPTLSPolicy:           strings.ToLower(getEnvDefault("SMTP_TLS_POLICY", "auto")),
 	}
 }
 

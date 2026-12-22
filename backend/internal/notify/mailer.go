@@ -2,15 +2,15 @@ package notify
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"html"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/smtp"
+	"strconv"
 	"strings"
+	"time"
+
+	mail "github.com/wneessen/go-mail"
 
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
@@ -18,41 +18,44 @@ import (
 
 // ShareEmail describes an invitation email sent when a file or folder is shared.
 type ShareEmail struct {
-	RecipientEmail string
-	OwnerEmail     string
-	ItemName       string
-	ItemType       string // "FILE" or "FOLDER"
-	Role           string // "viewer" or "editor"
-	ShareURL       string
-	Message        string
+	RecipientEmail string `json:"recipientEmail"`
+	OwnerEmail     string `json:"ownerEmail"`
+	ItemName       string `json:"itemName"`
+	ItemType       string `json:"itemType"` // "FILE" or "FOLDER"
+	Role           string `json:"role"`     // "viewer" or "editor"
+	ShareURL       string `json:"shareUrl"`
+	Message        string `json:"message,omitempty"`
 }
 
-// DeliveryResult summarizes what happened when sending a share notification.
+// DeliveryResult summarizes what happened when sending or enqueueing a share notification.
 type DeliveryResult struct {
 	Provider  string
 	MessageID string
+	Queued    bool
 	Simulated bool
 }
 
-// ShareMailer delivers share invitation emails.
+// ShareMailer delivers (or enqueues) share invitation emails.
 type ShareMailer interface {
 	SendShareEmail(ctx context.Context, email ShareEmail) (DeliveryResult, error)
 }
 
-// Mailer dispatches share invitation emails via Amazon SES, SMTP, or structured dev logs.
+// Mailer delivers share invitation emails synchronously via Amazon SES v2,
+// wneessen/go-mail (SMTP), or structured dev logs when no provider is configured.
 type Mailer struct {
-	ses      *awsclient.SESClient
-	smtpCfg  smtpConfig
-	logger   *slog.Logger
-	sendSMTP func(addr string, auth smtp.Auth, from string, to []string, msg []byte) error
+	ses        *awsclient.SESClient
+	smtpCfg    smtpConfig
+	logger     *slog.Logger
+	sendGoMail func(ctx context.Context, host string, opts []mail.Option, msg *mail.Msg) error
 }
 
 type smtpConfig struct {
-	host     string
-	port     string
-	username string
-	password string
-	from     string
+	host      string
+	port      string
+	username  string
+	password  string
+	from      string
+	tlsPolicy string
 }
 
 func (s smtpConfig) enabled() bool {
@@ -76,18 +79,50 @@ func NewMailer(cfg config.Config, credProvider awsclient.CredentialProvider, htt
 	if smtpFrom == "" {
 		smtpFrom = cfg.SESFromEmail
 	}
+	tlsPolicy := strings.ToLower(strings.TrimSpace(cfg.SMTPTLSPolicy))
+	if tlsPolicy == "" {
+		tlsPolicy = "auto"
+	}
 	return &Mailer{
 		ses: sesClient,
 		smtpCfg: smtpConfig{
-			host:     cfg.SMTPHost,
-			port:     cfg.SMTPPort,
-			username: cfg.SMTPUsername,
-			password: cfg.SMTPPassword,
-			from:     smtpFrom,
+			host:      cfg.SMTPHost,
+			port:      cfg.SMTPPort,
+			username:  cfg.SMTPUsername,
+			password:  cfg.SMTPPassword,
+			from:      smtpFrom,
+			tlsPolicy: tlsPolicy,
 		},
-		logger:   logger,
-		sendSMTP: smtp.SendMail,
+		logger:     logger,
+		sendGoMail: defaultSendGoMail,
 	}
+}
+
+// ProviderName reports which outbound provider will handle emails ("ses", "smtp", or "log").
+func (m *Mailer) ProviderName() string {
+	if m.ses != nil && m.ses.Enabled() {
+		return "ses"
+	}
+	if m.smtpCfg.enabled() {
+		return "smtp"
+	}
+	return "log"
+}
+
+// HasRealProvider reports whether SES or SMTP is configured for actual email delivery.
+func (m *Mailer) HasRealProvider() bool {
+	return m.ProviderName() != "log"
+}
+
+func defaultSendGoMail(ctx context.Context, host string, opts []mail.Option, msg *mail.Msg) error {
+	client, err := mail.NewClient(host, opts...)
+	if err != nil {
+		return fmt.Errorf("creating go-mail SMTP client: %w", err)
+	}
+	if err := client.DialAndSendWithContext(ctx, msg); err != nil {
+		return fmt.Errorf("sending email via go-mail SMTP: %w", err)
+	}
+	return nil
 }
 
 func (m *Mailer) SendShareEmail(ctx context.Context, email ShareEmail) (DeliveryResult, error) {
@@ -118,7 +153,7 @@ func (m *Mailer) SendShareEmail(ctx context.Context, email ShareEmail) (Delivery
 	}
 
 	if m.smtpCfg.enabled() {
-		if err := m.deliverSMTP(email, subject, textBody, htmlBody); err != nil {
+		if err := m.deliverSMTP(ctx, email, subject, textBody, htmlBody); err != nil {
 			return DeliveryResult{Provider: "smtp"}, err
 		}
 		m.logger.Info("share_email_sent",
@@ -142,33 +177,87 @@ func (m *Mailer) SendShareEmail(ctx context.Context, email ShareEmail) (Delivery
 	return DeliveryResult{Provider: "log", Simulated: true}, nil
 }
 
-func (m *Mailer) deliverSMTP(email ShareEmail, subject, textBody, htmlBody string) error {
-	boundary := randomBoundary()
-	from := sanitizeHeaderValue(m.smtpCfg.from)
-	to := sanitizeHeaderValue(email.RecipientEmail)
-	replyTo := sanitizeHeaderValue(email.OwnerEmail)
-	cleanSubject := sanitizeHeaderValue(subject)
-
-	var headers strings.Builder
-	fmt.Fprintf(&headers, "From: %s\r\n", from)
-	fmt.Fprintf(&headers, "To: %s\r\n", to)
-	if replyTo != "" {
-		fmt.Fprintf(&headers, "Reply-To: %s\r\n", replyTo)
+func (m *Mailer) deliverSMTP(ctx context.Context, email ShareEmail, subject, textBody, htmlBody string) error {
+	msg, err := buildGoMailMessage(m.smtpCfg.from, email, subject, textBody, htmlBody)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(&headers, "Subject: %s\r\n", cleanSubject)
-	headers.WriteString("MIME-Version: 1.0\r\n")
-	fmt.Fprintf(&headers, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
-
-	fmt.Fprintf(&headers, "--%s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", boundary, textBody)
-	fmt.Fprintf(&headers, "--%s\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n", boundary, htmlBody)
-	fmt.Fprintf(&headers, "--%s--\r\n", boundary)
-
-	var auth smtp.Auth
-	if m.smtpCfg.username != "" || m.smtpCfg.password != "" {
-		auth = smtp.PlainAuth("", m.smtpCfg.username, m.smtpCfg.password, m.smtpCfg.host)
+	opts, err := buildGoMailOptions(m.smtpCfg)
+	if err != nil {
+		return err
 	}
-	addr := net.JoinHostPort(m.smtpCfg.host, m.smtpCfg.port)
-	return m.sendSMTP(addr, auth, from, []string{to}, []byte(headers.String()))
+	return m.sendGoMail(ctx, m.smtpCfg.host, opts, msg)
+}
+
+func buildGoMailMessage(from string, email ShareEmail, subject, textBody, htmlBody string) (*mail.Msg, error) {
+	msg := mail.NewMsg()
+	if err := msg.From(sanitizeHeaderValue(from)); err != nil {
+		return nil, fmt.Errorf("invalid SMTP sender address: %w", err)
+	}
+	if err := msg.To(sanitizeHeaderValue(email.RecipientEmail)); err != nil {
+		return nil, fmt.Errorf("invalid recipient address: %w", err)
+	}
+	if replyTo := sanitizeHeaderValue(email.OwnerEmail); replyTo != "" {
+		if err := msg.ReplyTo(replyTo); err != nil {
+			return nil, fmt.Errorf("invalid reply-to address: %w", err)
+		}
+	}
+	msg.Subject(sanitizeHeaderValue(subject))
+	msg.SetBodyString(mail.TypeTextPlain, textBody)
+	msg.AddAlternativeString(mail.TypeTextHTML, htmlBody)
+	return msg, nil
+}
+
+func buildGoMailOptions(cfg smtpConfig) ([]mail.Option, error) {
+	port := 587
+	if rawPort := strings.TrimSpace(cfg.port); rawPort != "" {
+		parsed, err := strconv.Atoi(rawPort)
+		if err != nil || parsed <= 0 || parsed > 65535 {
+			return nil, fmt.Errorf("invalid SMTP_PORT %q", cfg.port)
+		}
+		port = parsed
+	}
+
+	opts := []mail.Option{
+		mail.WithPort(port),
+		mail.WithTimeout(15 * time.Second),
+	}
+
+	if cfg.username != "" || cfg.password != "" {
+		opts = append(opts,
+			mail.WithSMTPAuth(mail.SMTPAuthAutoDiscover),
+			mail.WithUsername(cfg.username),
+			mail.WithPassword(cfg.password),
+		)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.tlsPolicy)) {
+	case "none":
+		opts = append(opts, mail.WithTLSPolicy(mail.NoTLS))
+	case "mandatory":
+		if port == 465 {
+			opts = append(opts, mail.WithSSLPort(false))
+		} else {
+			opts = append(opts, mail.WithTLSPolicy(mail.TLSMandatory))
+		}
+	case "opportunistic":
+		opts = append(opts, mail.WithTLSPolicy(mail.TLSOpportunistic))
+	default: // "auto"
+		if port == 465 {
+			opts = append(opts, mail.WithSSLPort(false))
+		} else if isLocalSMTPHost(cfg.host) && port == 1025 {
+			opts = append(opts, mail.WithTLSPolicy(mail.NoTLS))
+		} else {
+			opts = append(opts, mail.WithTLSPolicy(mail.TLSOpportunistic))
+		}
+	}
+
+	return opts, nil
+}
+
+func isLocalSMTPHost(host string) bool {
+	lower := strings.ToLower(strings.TrimSpace(host))
+	return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "mailpit" || lower == "mailhog"
 }
 
 // BuildShareEmailContent generates the subject, plain-text body, and escaped HTML body.
@@ -233,12 +322,4 @@ func sanitizeHeaderValue(raw string) string {
 	cleaned := strings.ReplaceAll(raw, "\r", " ")
 	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
 	return strings.TrimSpace(cleaned)
-}
-
-func randomBoundary() string {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "clouddrive-boundary-fallback"
-	}
-	return "clouddrive-" + hex.EncodeToString(b[:])
 }
