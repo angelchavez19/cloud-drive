@@ -63,7 +63,14 @@ func main() {
 	driveService.SetThumbnailEligibility(func(mimeType, fileName string) bool {
 		return thumbnail.IsEligibleHint(mimeType, fileName) != thumbnail.KindNone
 	})
-	driveService.SetShareMailer(notify.NewMailer(cfg, awsCredProvider, httpClient, logger))
+	shareMailer := notify.NewMailer(cfg, awsCredProvider, httpClient, logger)
+	emailSQSClient := awsclient.NewSQSClient(awsclient.SQSConfig{
+		Region:             cfg.AWSRegion,
+		QueueURL:           cfg.SQSEmailQueueURL,
+		CredentialProvider: awsCredProvider,
+	}, &http.Client{Timeout: 30 * time.Second})
+	emailDispatcher := notify.NewAsyncDispatcher(shareMailer, shareMailer.ProviderName(), emailSQSClient, logger)
+	driveService.SetShareMailer(emailDispatcher)
 	driveHandler := drive.NewHandler(cfg, driveService)
 
 	sqsClient := awsclient.NewSQSClient(awsclient.SQSConfig{
@@ -75,6 +82,7 @@ func main() {
 	thumbWorker := thumbnail.NewWorker(sqsClient, thumbProcessor, logger)
 	workerCtx, stopWorker := context.WithCancel(context.Background())
 	defer stopWorker()
+	emailDispatcher.Start(workerCtx)
 	if sqsClient.Enabled() {
 		go thumbWorker.Run(workerCtx)
 	}
@@ -118,12 +126,15 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 
-	stopWorker()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
+	stopWorker()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer drainCancel()
+	emailDispatcher.Shutdown(drainCtx)
 }
 
 func withCORS(allowedOrigin string, next http.Handler) http.Handler {

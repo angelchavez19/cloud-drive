@@ -855,7 +855,7 @@ func (f *fakeShareMailer) SendShareEmail(_ context.Context, email notify.ShareEm
 	if f.sendErr != nil {
 		return notify.DeliveryResult{Provider: "ses"}, f.sendErr
 	}
-	return notify.DeliveryResult{Provider: "ses", MessageID: "msg-1"}, nil
+	return notify.DeliveryResult{Provider: "ses", Queued: true}, nil
 }
 
 func TestGrantCollaboratorOptionalEmailNotification(t *testing.T) {
@@ -902,8 +902,8 @@ func TestGrantCollaboratorOptionalEmailNotification(t *testing.T) {
 		Notification ShareNotificationResult `json:"notification"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &notifiedResp)
-	if !notifiedResp.Notification.Requested || notifiedResp.Notification.Status != "sent" || notifiedResp.Notification.Provider != "ses" {
-		t.Fatalf("expected sent notification, got %+v", notifiedResp.Notification)
+	if !notifiedResp.Notification.Requested || notifiedResp.Notification.Status != "queued" || notifiedResp.Notification.Provider != "ses" {
+		t.Fatalf("expected queued notification, got %+v", notifiedResp.Notification)
 	}
 	if len(mailer.sent) != 1 {
 		t.Fatalf("expected 1 email sent, got %d", len(mailer.sent))

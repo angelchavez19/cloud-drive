@@ -196,10 +196,12 @@ func (s *Service) GrantCollaborator(ctx context.Context, ownerSub, ownerEmail, i
 		notification.Provider = delivery.Provider
 		if sendErr != nil {
 			notification.Status = "failed"
-			notification.Detail = "Access was granted, but the email notification could not be delivered."
+			notification.Detail = "Access was granted, but the email notification could not be queued."
 		} else if delivery.Simulated {
 			notification.Status = "simulated"
 			notification.Detail = "Access granted. No email provider (SES/SMTP) is configured, so the email was logged on the server."
+		} else if delivery.Queued {
+			notification.Status = "queued"
 		} else {
 			notification.Status = "sent"
 		}

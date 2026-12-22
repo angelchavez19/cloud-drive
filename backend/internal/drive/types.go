@@ -163,7 +163,7 @@ type GrantCollaboratorOptions struct {
 
 type ShareNotificationResult struct {
 	Requested bool   `json:"requested"`
-	Status    string `json:"status"` // "not_requested", "sent", "simulated", or "failed"
+	Status    string `json:"status"` // "not_requested", "queued", "sent", "simulated", or "failed"
 	Provider  string `json:"provider,omitempty"`
 	ShareURL  string `json:"shareUrl,omitempty"`
 	Detail    string `json:"detail,omitempty"`
