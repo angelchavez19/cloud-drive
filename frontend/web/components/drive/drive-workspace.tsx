@@ -1326,7 +1326,7 @@ export function DriveWorkspace({
             )}
 
             {/* Breadcrumbs & Context Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-h-9 flex-wrap items-center justify-between gap-2">
               <nav
                 aria-label="Breadcrumb"
                 className="flex flex-wrap items-center gap-1 text-sm"
@@ -1401,77 +1401,11 @@ export function DriveWorkspace({
                 )}
               </nav>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {!(navView === "shared" && !debouncedSearch) &&
-                  items.length > 0 && (
-                    <div
-                      data-keep-selection="true"
-                      className="inline-flex items-center rounded-lg border bg-background p-0.5"
-                    >
-                      <div className="flex items-center px-1.5 py-1">
-                        <Checkbox
-                          checked={masterCheckboxState}
-                          onCheckedChange={toggleSelectAll}
-                          aria-label={
-                            selectedIds.size > 0 ? "Deselect all" : "Select all"
-                          }
-                          className="after:-inset-1"
-                        />
-                      </div>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            data-keep-selection="true"
-                            aria-label="Selection options"
-                            className="flex h-6 w-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                          >
-                            <ChevronDown className="size-3.5" />
-                          </button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start" className="w-40">
-                          <DropdownMenuItem
-                            onSelect={() => selectByFilter("all")}
-                          >
-                            All
-                            <span className="ml-auto text-xs text-muted-foreground">
-                              {items.length}
-                            </span>
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            disabled={selectedIds.size === 0}
-                            onSelect={() => selectByFilter("none")}
-                          >
-                            None
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            disabled={folderCount === 0}
-                            onSelect={() => selectByFilter("folders")}
-                          >
-                            Folders
-                            <span className="ml-auto text-xs text-muted-foreground">
-                              {folderCount}
-                            </span>
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            disabled={fileCount === 0}
-                            onSelect={() => selectByFilter("files")}
-                          >
-                            Files
-                            <span className="ml-auto text-xs text-muted-foreground">
-                              {fileCount}
-                            </span>
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </div>
-                  )}
-
+              <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                 {selectedIds.size > 0 && (
                   <div
                     data-keep-selection="true"
-                    className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1 text-xs"
+                    className="flex h-9 items-center gap-1.5 rounded-lg border bg-background px-2.5 text-xs"
                   >
                     <span className="font-medium">
                       {selectedIds.size} selected
@@ -1545,6 +1479,72 @@ export function DriveWorkspace({
                     Empty Trash
                   </Button>
                 )}
+
+                {!(navView === "shared" && !debouncedSearch) &&
+                  items.length > 0 && (
+                    <div
+                      data-keep-selection="true"
+                      className="inline-flex h-9 shrink-0 items-center rounded-lg border bg-background p-0.5"
+                    >
+                      <div className="flex items-center px-2">
+                        <Checkbox
+                          checked={masterCheckboxState}
+                          onCheckedChange={toggleSelectAll}
+                          aria-label={
+                            selectedIds.size > 0 ? "Deselect all" : "Select all"
+                          }
+                          className="after:-inset-1"
+                        />
+                      </div>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            data-keep-selection="true"
+                            aria-label="Selection options"
+                            className="flex h-7 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          >
+                            <ChevronDown className="size-3.5" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem
+                            onSelect={() => selectByFilter("all")}
+                          >
+                            All
+                            <span className="ml-auto text-xs text-muted-foreground">
+                              {items.length}
+                            </span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={selectedIds.size === 0}
+                            onSelect={() => selectByFilter("none")}
+                          >
+                            None
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            disabled={folderCount === 0}
+                            onSelect={() => selectByFilter("folders")}
+                          >
+                            Folders
+                            <span className="ml-auto text-xs text-muted-foreground">
+                              {folderCount}
+                            </span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={fileCount === 0}
+                            onSelect={() => selectByFilter("files")}
+                          >
+                            Files
+                            <span className="ml-auto text-xs text-muted-foreground">
+                              {fileCount}
+                            </span>
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  )}
               </div>
             </div>
           </div>
