@@ -105,6 +105,15 @@ import {
   uploadFileMultipart,
   uploadToPresignedUrl,
 } from "@/lib/drive-api";
+import {
+  type DriveLayoutPref,
+  type DriveNavViewPref,
+  PREF_KEYS,
+  parseLayoutPref,
+  parseNavViewPref,
+  readClientPreference,
+  saveViewPreference,
+} from "@/lib/preferences";
 
 const NOTICE_MESSAGES: Record<string, string> = {
   password_created:
@@ -192,17 +201,45 @@ function ItemIcon({
 export function DriveWorkspace({
   user,
   initialNotice,
+  initialLayout = "list",
+  initialNavView = "drive",
 }: {
   user: AuthUser;
   initialNotice?: string;
+  initialLayout?: DriveLayoutPref;
+  initialNavView?: DriveNavViewPref;
 }) {
-  const [navView, setNavView] = useState<
-    "drive" | "recent" | "shared" | "trash"
-  >("drive");
+  const [navView, setNavViewState] = useState<DriveNavViewPref>(initialNavView);
   const [currentFolderId, setCurrentFolderId] = useState("root");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [layout, setLayout] = useState<"list" | "grid">("list");
+  const [layout, setLayoutState] = useState<DriveLayoutPref>(initialLayout);
+
+  const setLayout = useCallback((next: DriveLayoutPref) => {
+    setLayoutState(next);
+    saveViewPreference(PREF_KEYS.layout, next);
+  }, []);
+
+  const setNavView = useCallback((next: DriveNavViewPref) => {
+    setNavViewState(next);
+    saveViewPreference(PREF_KEYS.navView, next);
+  }, []);
+
+  // Hydrate from localStorage if cookies were cleared or not yet set.
+  useEffect(() => {
+    const storedLayout = readClientPreference(PREF_KEYS.layout);
+    if (storedLayout) {
+      const parsed = parseLayoutPref(storedLayout);
+      setLayoutState(parsed);
+      saveViewPreference(PREF_KEYS.layout, parsed);
+    }
+    const storedNav = readClientPreference(PREF_KEYS.navView);
+    if (storedNav) {
+      const parsed = parseNavViewPref(storedNav);
+      setNavViewState(parsed);
+      saveViewPreference(PREF_KEYS.navView, parsed);
+    }
+  }, []);
 
   const [items, setItems] = useState<DriveItem[]>([]);
   const [sharedItems, setSharedItems] = useState<SharedWithMeItem[]>([]);

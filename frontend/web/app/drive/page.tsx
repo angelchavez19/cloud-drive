@@ -1,7 +1,13 @@
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { DriveWorkspace } from "@/components/drive/drive-workspace";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  PREF_KEYS,
+  parseLayoutPref,
+  parseNavViewPref,
+} from "@/lib/preferences";
 import { getSessionUser } from "@/lib/session";
 
 async function DriveContent({
@@ -14,8 +20,22 @@ async function DriveContent({
     redirect("/");
   }
 
-  const params = await searchParams;
-  return <DriveWorkspace user={user} initialNotice={params.notice} />;
+  const [params, cookieStore] = await Promise.all([searchParams, cookies()]);
+  const initialLayout = parseLayoutPref(
+    cookieStore.get(PREF_KEYS.layout)?.value,
+  );
+  const initialNavView = parseNavViewPref(
+    cookieStore.get(PREF_KEYS.navView)?.value,
+  );
+
+  return (
+    <DriveWorkspace
+      user={user}
+      initialNotice={params.notice}
+      initialLayout={initialLayout}
+      initialNavView={initialNavView}
+    />
+  );
 }
 
 function DriveFallback() {

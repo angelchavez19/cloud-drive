@@ -57,6 +57,12 @@ import {
   type ShareLink,
   uploadToPresignedUrl,
 } from "@/lib/drive-api";
+import {
+  PREF_KEYS,
+  parseShareExpiryPref,
+  readClientPreference,
+  saveViewPreference,
+} from "@/lib/preferences";
 
 export function NewFolderDialog({
   open,
@@ -423,6 +429,13 @@ export function ShareDialog({
   const [linkPassword, setLinkPassword] = useState("");
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
 
+  useEffect(() => {
+    const saved = readClientPreference(PREF_KEYS.shareExpiry);
+    if (saved !== null) {
+      setExpiresInHours(parseShareExpiryPref(saved));
+    }
+  }, []);
+
   // People sharing state
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"viewer" | "editor">("viewer");
@@ -685,7 +698,11 @@ export function ShareDialog({
                   <select
                     id="share-expiry"
                     value={expiresInHours}
-                    onChange={(e) => setExpiresInHours(Number(e.target.value))}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setExpiresInHours(next);
+                      saveViewPreference(PREF_KEYS.shareExpiry, String(next));
+                    }}
                     className="flex h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus-visible:border-ring"
                   >
                     <option value={24}>24 hours</option>

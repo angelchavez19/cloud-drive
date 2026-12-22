@@ -27,6 +27,16 @@ test.describe("CloudDrive browser E2E against LocalStack", () => {
     await expect(page).toHaveURL(/\/drive/);
     await expect(page.getByText("My Drive").first()).toBeVisible();
 
+    // Switch to Grid view, reload, and verify preference persists via cookie/localStorage
+    await page.getByRole("button", { name: "Grid view" }).click();
+    await page.reload();
+    await expect(page).toHaveURL(/\/drive/);
+    const savedLayout = await page.evaluate(() =>
+      window.localStorage.getItem("cd_pref_layout"),
+    );
+    expect(savedLayout).toBe("grid");
+    await page.getByRole("button", { name: "List view" }).click();
+
     // 2. Create a folder
     await page.getByRole("button", { name: "New", exact: true }).click();
     await page.getByRole("menuitem", { name: "New folder" }).click();

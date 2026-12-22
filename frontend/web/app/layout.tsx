@@ -43,6 +43,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <ThemeProvider
           attribute="class"
           defaultTheme="system"
+          storageKey="cd_theme"
           enableSystem
           disableTransitionOnChange
         >
