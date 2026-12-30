@@ -2,6 +2,8 @@
 
 A minimalist, production-grade cloud storage platform (Google Drive clone) built with **Go**, **Next.js**, and **AWS CDK**. Designed around direct-to-S3 uploads, single-table DynamoDB modeling, event-driven serverless thumbnail generation, hybrid Cognito authentication (Google OAuth2 + email/password + TOTP MFA), and `$0/month` idle serverless deployment options.
 
+> **Architecture Case Study (Blog):** [Read in English](https://caminoasenior.angelchavez.dev/articles/case-studies/cloud-drive-architecture) · [Leer en Español](https://caminoasenior.angelchavez.dev/es/articles/case-studies/cloud-drive-architecture)
+
 ---
 
 ## Architecture
