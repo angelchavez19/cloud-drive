@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"cloud-drive/backend/internal/awsclient"
 	"cloud-drive/backend/internal/config"
 	"cloud-drive/backend/internal/drive"
+	"cloud-drive/backend/internal/lambdahttp"
 	"cloud-drive/backend/internal/notify"
 	"cloud-drive/backend/internal/thumbnail"
 )
@@ -63,6 +65,9 @@ func main() {
 	driveService.SetThumbnailEligibility(func(mimeType, fileName string) bool {
 		return thumbnail.IsEligibleHint(mimeType, fileName) != thumbnail.KindNone
 	})
+	lambdaRuntimeAPI := strings.TrimSpace(os.Getenv("AWS_LAMBDA_RUNTIME_API"))
+	isLambda := lambdaRuntimeAPI != ""
+
 	shareMailer := notify.NewMailer(cfg, awsCredProvider, httpClient, logger)
 	emailSQSClient := awsclient.NewSQSClient(awsclient.SQSConfig{
 		Region:             cfg.AWSRegion,
@@ -70,7 +75,13 @@ func main() {
 		CredentialProvider: awsCredProvider,
 	}, &http.Client{Timeout: 30 * time.Second})
 	emailDispatcher := notify.NewAsyncDispatcher(shareMailer, shareMailer.ProviderName(), emailSQSClient, logger)
-	driveService.SetShareMailer(emailDispatcher)
+	if isLambda && !emailSQSClient.Enabled() {
+		// Inside Lambda without an SQS email queue, deliver synchronously before the
+		// execution environment freezes at the end of the invocation.
+		driveService.SetShareMailer(shareMailer)
+	} else {
+		driveService.SetShareMailer(emailDispatcher)
+	}
 	driveHandler := drive.NewHandler(cfg, driveService)
 
 	sqsClient := awsclient.NewSQSClient(awsclient.SQSConfig{
@@ -82,9 +93,13 @@ func main() {
 	thumbWorker := thumbnail.NewWorker(sqsClient, thumbProcessor, logger)
 	workerCtx, stopWorker := context.WithCancel(context.Background())
 	defer stopWorker()
-	emailDispatcher.Start(workerCtx)
-	if sqsClient.Enabled() {
-		go thumbWorker.Run(workerCtx)
+	if !isLambda {
+		emailDispatcher.Start(workerCtx)
+		if cfg.EnableEmbeddedThumbnailWorker && sqsClient.Enabled() {
+			go thumbWorker.Run(workerCtx)
+		} else if sqsClient.Enabled() {
+			logger.Info("embedded thumbnail worker disabled; delegating thumbnail processing to dedicated worker/Lambda")
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -100,6 +115,16 @@ func main() {
 			withCORS(cfg.FrontendURL, mux),
 		),
 	)
+
+	if isLambda {
+		ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopSig()
+		if err := lambdahttp.Run(ctx, lambdaRuntimeAPI, handler, logger); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error("lambda HTTP runtime failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,

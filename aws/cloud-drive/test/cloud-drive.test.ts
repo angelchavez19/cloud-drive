@@ -2,9 +2,17 @@ import * as cdk from 'aws-cdk-lib/core';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { CloudDriveStack } from '../lib/cloud-drive-stack';
 
+function createTestApp(): cdk.App {
+  return new cdk.App({
+    context: {
+      'aws:cdk:bundling-stacks': [],
+    },
+  });
+}
+
 describe('CloudDriveStack Cognito Auth', () => {
   test('creates UserPool, Domain, and OAuth2 App Client without Google credentials', () => {
-    const app = new cdk.App();
+    const app = createTestApp();
     const stack = new CloudDriveStack(app, 'TestStack', {
       cognitoDomainPrefix: 'test-cloud-drive',
       callbackUrls: ['http://localhost:8080/auth/callback'],
@@ -53,7 +61,7 @@ describe('CloudDriveStack Cognito Auth', () => {
   });
 
   test('grants PreSignUp Lambda least-privilege Cognito linking permissions', () => {
-    const app = new cdk.App();
+    const app = createTestApp();
     const stack = new CloudDriveStack(app, 'TestLambdaPermsStack', {
       cognitoDomainPrefix: 'test-cloud-drive',
     });
@@ -77,12 +85,14 @@ describe('CloudDriveStack Cognito Auth', () => {
     });
   });
 
-  test('registers Google Identity Provider when credentials are provided', () => {
-    const app = new cdk.App();
-    const stack = new CloudDriveStack(app, 'TestGoogleStack', {
+  test('resolves Google OAuth client secret from AWS Secrets Manager without plaintext leakage', () => {
+    const app = createTestApp();
+    const stack = new CloudDriveStack(app, 'TestGoogleSecretsManagerStack', {
       cognitoDomainPrefix: 'test-cloud-drive',
       googleClientId: 'google-client-id-123',
-      googleClientSecret: 'google-client-secret-456',
+      googleClientSecretName: 'cloud-drive/google-oauth',
+      googleClientSecretJsonField: 'client_secret',
+      retainData: true,
     });
 
     const template = Template.fromStack(stack);
@@ -92,7 +102,8 @@ describe('CloudDriveStack Cognito Auth', () => {
       ProviderType: 'Google',
       ProviderDetails: Match.objectLike({
         client_id: 'google-client-id-123',
-        client_secret: 'google-client-secret-456',
+        client_secret:
+          '{{resolve:secretsmanager:cloud-drive/google-oauth:SecretString:client_secret::}}',
         authorize_scopes: 'openid email profile',
       }),
     });
@@ -102,8 +113,41 @@ describe('CloudDriveStack Cognito Auth', () => {
     });
   });
 
-  test('provisions private S3 files bucket with CORS and DynamoDB single-table with GSIs', () => {
-    const app = new cdk.App();
+  test('rejects plaintext Google OAuth secret when retainData is true', () => {
+    const app = createTestApp();
+    expect(
+      () =>
+        new CloudDriveStack(app, 'TestPlaintextProdGuardStack', {
+          cognitoDomainPrefix: 'test-cloud-drive',
+          googleClientId: 'google-client-id-123',
+          googleClientSecret: 'unsafe-plaintext-secret',
+          retainData: true,
+        }),
+    ).toThrow(/Secrets Manager/i);
+  });
+
+  test('allows deprecated plaintext Google secret fallback for ephemeral stacks', () => {
+    const app = createTestApp();
+    const stack = new CloudDriveStack(app, 'TestGooglePlaintextFallbackStack', {
+      cognitoDomainPrefix: 'test-cloud-drive',
+      googleClientId: 'google-client-id-123',
+      googleClientSecret: 'ephemeral-dev-secret',
+      retainData: false,
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.hasResourceProperties('AWS::Cognito::UserPoolIdentityProvider', {
+      ProviderName: 'Google',
+      ProviderDetails: Match.objectLike({
+        client_id: 'google-client-id-123',
+        client_secret: 'ephemeral-dev-secret',
+      }),
+    });
+  });
+
+  test('provisions private S3 bucket, DynamoDB table, SQS queues, and isolated ARM64 Thumbnail Lambda', () => {
+    const app = createTestApp();
     const stack = new CloudDriveStack(app, 'TestStorageStack', {
       cognitoDomainPrefix: 'test-cloud-drive',
       frontendOrigins: ['http://localhost:3000'],
@@ -196,6 +240,23 @@ describe('CloudDriveStack Cognito Auth', () => {
       },
     });
 
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Runtime: 'provided.al2023',
+      Handler: 'bootstrap',
+      Architectures: ['arm64'],
+      MemorySize: 1024,
+      Timeout: 60,
+    });
+
+    template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
+      BatchSize: 5,
+      MaximumBatchingWindowInSeconds: 5,
+      FunctionResponseTypes: ['ReportBatchItemFailures'],
+      ScalingConfig: {
+        MaximumConcurrency: 5,
+      },
+    });
+
     template.hasResourceProperties('AWS::SQS::Queue', {
       QueueName: 'cloud-drive-emails-dlq',
     });
@@ -208,15 +269,17 @@ describe('CloudDriveStack Cognito Auth', () => {
       }),
     });
 
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 4);
+    // 4 core alarms + 1 isolated Thumbnail Lambda errors alarm
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 5);
   });
 
-  test('deploys ECS Fargate backend and frontend with HTTPS, native IAM Task Role, and ALB alarm', () => {
-    const app = new cdk.App();
-    const stack = new CloudDriveStack(app, 'TestProdDeployStack', {
-      cognitoDomainPrefix: 'prod-cloud-drive',
+  test('budget ECS profile uses 0 NAT Gateways, 1 shared ALB, 1 task/service, and disables embedded thumbnail worker', () => {
+    const app = createTestApp();
+    const stack = new CloudDriveStack(app, 'TestBudgetDeployStack', {
+      cognitoDomainPrefix: 'budget-cloud-drive',
       deployBackend: true,
       deployFrontend: true,
+      deploymentProfile: 'budget',
       backendImageUri: 'public.ecr.aws/example/clouddrive-api:latest',
       frontendImageUri: 'public.ecr.aws/example/clouddrive-web:latest',
       certificateArn:
@@ -230,7 +293,35 @@ describe('CloudDriveStack Cognito Auth', () => {
 
     const template = Template.fromStack(stack);
 
+    template.resourceCountIs('AWS::EC2::NatGateway', 0);
+    template.resourceCountIs('AWS::ElasticLoadBalancingV2::LoadBalancer', 1);
     template.resourceCountIs('AWS::ECS::Service', 2);
+
+    const services = template.findResources('AWS::ECS::Service');
+    for (const svc of Object.values(services)) {
+      const props = svc.Properties as {
+        DesiredCount?: number;
+        NetworkConfiguration?: {
+          AwsvpcConfiguration?: { AssignPublicIp?: string };
+        };
+      };
+      expect(props.DesiredCount).toBe(1);
+      expect(props.NetworkConfiguration?.AwsvpcConfiguration?.AssignPublicIp).toBe(
+        'ENABLED',
+      );
+    }
+
+    template.hasResourceProperties('AWS::ElasticLoadBalancingV2::ListenerRule', {
+      Conditions: Match.arrayWith([
+        Match.objectLike({
+          Field: 'host-header',
+          HostHeaderConfig: {
+            Values: ['drive.clouddrive.example.com'],
+          },
+        }),
+      ]),
+    });
+
     template.hasResourceProperties('AWS::ECS::TaskDefinition', {
       ContainerDefinitions: Match.arrayWith([
         Match.objectLike({
@@ -240,11 +331,46 @@ describe('CloudDriveStack Cognito Auth', () => {
               Value: 'https://drive.clouddrive.example.com',
             },
             { Name: 'COOKIE_SECURE', Value: 'true' },
+            { Name: 'ENABLE_EMBEDDED_THUMBNAIL_WORKER', Value: 'false' },
             { Name: 'SES_FROM_EMAIL', Value: 'no-reply@clouddrive.example.com' },
           ]),
         }),
       ]),
     });
+
+    // 5 core alarms + 1 ALB 5xx alarm
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 6);
+  });
+
+  test('ha ECS profile deploys NAT Gateway, dedicated ALBs, 2 tasks/service, and IAM grants', () => {
+    const app = createTestApp();
+    const stack = new CloudDriveStack(app, 'TestHaProdDeployStack', {
+      cognitoDomainPrefix: 'prod-cloud-drive',
+      deployBackend: true,
+      deployFrontend: true,
+      deploymentProfile: 'ha',
+      backendImageUri: 'public.ecr.aws/example/clouddrive-api:latest',
+      frontendImageUri: 'public.ecr.aws/example/clouddrive-web:latest',
+      certificateArn:
+        'arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012',
+      apiDomainName: 'api.clouddrive.example.com',
+      frontendDomainName: 'drive.clouddrive.example.com',
+      hostedZoneId: 'Z1234567890ABC',
+      hostedZoneName: 'clouddrive.example.com',
+      sesFromEmail: 'no-reply@clouddrive.example.com',
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.resourceCountIs('AWS::EC2::NatGateway', 1);
+    template.resourceCountIs('AWS::ElasticLoadBalancingV2::LoadBalancer', 2);
+    template.resourceCountIs('AWS::ECS::Service', 2);
+
+    const services = template.findResources('AWS::ECS::Service');
+    for (const svc of Object.values(services)) {
+      const props = svc.Properties as { DesiredCount?: number };
+      expect(props.DesiredCount).toBe(2);
+    }
 
     // Verify native IAM Task Role receives Cognito, S3, DynamoDB, SQS, and scoped SES grants
     template.hasResourceProperties('AWS::IAM::Policy', {
@@ -270,15 +396,68 @@ describe('CloudDriveStack Cognito Auth', () => {
       },
     });
 
-    // 4 core alarms + 1 ALB 5xx alarm, all wired to SNS alerts topic
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 5);
+    // 5 core alarms + 1 ALB 5xx alarm, all wired to SNS alerts topic
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 6);
     template.hasResourceProperties('AWS::SNS::Topic', {
       TopicName: 'cloud-drive-alerts',
     });
   });
 
+  test('lambda backendCompute deploys $0-idle Go Lambda Function URL with zero VPC, NAT Gateway, or ALB', () => {
+    const app = createTestApp();
+    const stack = new CloudDriveStack(app, 'TestLambdaApiStack', {
+      cognitoDomainPrefix: 'lambda-cloud-drive',
+      deployBackend: true,
+      backendCompute: 'lambda',
+      frontendOrigins: ['https://drive.vercel.app'],
+    });
+
+    const template = Template.fromStack(stack);
+
+    template.resourceCountIs('AWS::EC2::VPC', 0);
+    template.resourceCountIs('AWS::EC2::NatGateway', 0);
+    template.resourceCountIs('AWS::ElasticLoadBalancingV2::LoadBalancer', 0);
+    template.resourceCountIs('AWS::ECS::Service', 0);
+    template.resourceCountIs('AWS::Lambda::Url', 1);
+
+    template.hasResourceProperties('AWS::Lambda::Url', {
+      AuthType: 'NONE',
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Runtime: 'provided.al2023',
+      Handler: 'bootstrap',
+      Architectures: ['arm64'],
+      MemorySize: 512,
+      Timeout: 30,
+      Environment: {
+        Variables: Match.objectLike({
+          FRONTEND_URL: 'https://drive.vercel.app',
+          COOKIE_SECURE: 'true',
+          ENABLE_EMBEDDED_THUMBNAIL_WORKER: 'false',
+        }),
+      },
+    });
+
+    // 5 core alarms + 1 Backend Lambda errors alarm
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 6);
+  });
+
+  test('rejects deployFrontend=true combined with backendCompute="lambda"', () => {
+    const app = createTestApp();
+    expect(
+      () =>
+        new CloudDriveStack(app, 'TestInvalidLambdaFrontend', {
+          cognitoDomainPrefix: 'invalid-lambda',
+          deployBackend: true,
+          deployFrontend: true,
+          backendCompute: 'lambda',
+        }),
+    ).toThrow(/lambda/i);
+  });
+
   test('wires all CloudWatch alarms to SNS topic with email and HTTPS webhook subscriptions', () => {
-    const app = new cdk.App();
+    const app = createTestApp();
     const stack = new CloudDriveStack(app, 'TestAlertsStack', {
       cognitoDomainPrefix: 'alerts-cloud-drive',
       deployBackend: true,
@@ -322,7 +501,7 @@ describe('CloudDriveStack Cognito Auth', () => {
     });
 
     const alarms = template.findResources('AWS::CloudWatch::Alarm');
-    expect(Object.keys(alarms)).toHaveLength(5);
+    expect(Object.keys(alarms)).toHaveLength(6);
     for (const alarmDef of Object.values(alarms)) {
       const props = alarmDef.Properties as {
         AlarmActions?: unknown[];
@@ -334,7 +513,7 @@ describe('CloudDriveStack Cognito Auth', () => {
   });
 
   test('auto-provisions DNS-validated ACM certificate, HTTPS URLs, and data retention when configured', () => {
-    const app = new cdk.App();
+    const app = createTestApp();
     const stack = new CloudDriveStack(app, 'TestManagedHttpsStack', {
       cognitoDomainPrefix: 'managed-https-drive',
       deployBackend: true,
@@ -396,7 +575,7 @@ describe('CloudDriveStack Cognito Auth', () => {
   });
 
   test('rejects non-HTTPS alarmWebhookUrl during synthesis', () => {
-    const app = new cdk.App();
+    const app = createTestApp();
     expect(
       () =>
         new CloudDriveStack(app, 'TestInsecureWebhookStack', {

@@ -262,3 +262,34 @@ flowchart LR
 ### Consequences
 - `POST /api/items/{id}/collaborators` responds immediately regardless of SMTP/SES latency.
 - Production AWS deployments get durable retries, DLQ isolation, and CloudWatch alerting at `$0` idle cost while preserving seamless local development via LocalStack SQS or the automatic in-memory fallback.
+
+---
+
+## ADR-010: Isolated Thumbnail Lambda, Cost-Tiered Compute Profiles, and Secrets Manager OAuth
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-30
+
+### Context
+A review of the initial production stack surfaced three operational and cost improvements:
+1. **API vs. Thumbnail Resource Contention**: Running the SQS thumbnail worker in goroutines inside the same `256 CPU / 512 MiB` HTTP API container meant bursts of large images (`<= 25 MB`) competed directly with API request latency and memory headroom.
+2. **Fixed Idle Compute Cost**: Activating `deployBackend=true` always provisioned 1 NAT Gateway, up to 2 ALBs, and 2 tasks per service (~$90–$100/month fixed idle cost), even for staging or public portfolio demos.
+3. **Plaintext OAuth Secret in Synthesized Templates**: Passing `GOOGLE_CLIENT_SECRET` via `cdk.SecretValue.unsafePlainText(...)` embedded the secret directly into CloudFormation templates (`cdk.out`) instead of resolving it dynamically from AWS Secrets Manager.
+
+### Decisions
+1. **Isolated ARM64 Go Thumbnail Worker (`backend/cmd/thumbnail-worker` + AWS Lambda `provided.al2023`)**:
+   - Added a dedicated pure-Go worker binary (`backend/cmd/thumbnail-worker`) that runs automatically as an AWS Lambda custom runtime (`provided.al2023`, ARM64, `1024 MiB`, `60s` timeout) when `AWS_LAMBDA_RUNTIME_API` is set, or as a standalone SQS long-polling process otherwise.
+   - Wired to `CloudDriveThumbnailQueue` via `SqsEventSource` with `reportBatchItemFailures: true` (Partial Batch Response) and `maxConcurrency: 5`, plus a `ThumbnailLambdaErrorsAlarm` routed to SNS.
+   - Added `ENABLE_EMBEDDED_THUMBNAIL_WORKER` to `cmd/server` (default `true` for LocalStack dev; automatically set to `false` in AWS CDK when the dedicated Thumbnail Lambda is active, removing thumbnail queue permissions from the API IAM role).
+2. **Cost-Tiered Compute Profiles (`BACKEND_COMPUTE` & `DEPLOYMENT_PROFILE`)**:
+   - **`BACKEND_COMPUTE=lambda`**: Deploys `backend/cmd/server` on ARM64 AWS Lambda (`provided.al2023`) behind an HTTPS Lambda Function URL via a pure-Go Function URL v2 adapter (`backend/internal/lambdahttp`) — zero VPC, zero NAT Gateway, zero ALB, and **`$0/month` idle cost** when paired with Next.js on Vercel or Cloudflare Pages (avoiding AWS App Runner, which entered maintenance mode in March 2026).
+   - **`BACKEND_COMPUTE=fargate` + `DEPLOYMENT_PROFILE=budget` (default)**: Places Fargate tasks in public subnets (`natGateways: 0`, `assignPublicIp: true`), scales to `1` task per service, and shares **one ALB** between backend and frontend (host-based routing for custom domains or `/api/*`, `/auth/*`, `/health` vs `/*` path routing on a single DNS name), eliminating NAT Gateway and second-ALB fixed charges.
+   - **`BACKEND_COMPUTE=fargate` + `DEPLOYMENT_PROFILE=ha`**: Preserves the multi-AZ private-subnet + NAT Gateway + dedicated ALB + 2-task topology for high-availability production.
+3. **AWS Secrets Manager for Google OAuth2 (`GOOGLE_CLIENT_SECRET_NAME`)**:
+   - Replaced plaintext secret usage with `cdk.SecretValue.secretsManager(name, jsonField ? { jsonField } : undefined)` so CloudFormation resolves `{{resolve:secretsmanager:...}}` dynamically at deploy time.
+   - Added a hard synthesis and preflight guardrail rejecting plaintext `GOOGLE_CLIENT_SECRET` whenever `RETAIN_DATA=true`.
+
+### Consequences
+- Image/document thumbnail spikes no longer impact API tail latency or memory stability, while remaining `$0` at idle.
+- Public demos can run end-to-end on AWS for `$0/month` idle (`BACKEND_COMPUTE=lambda` + Vercel/Cloudflare Pages) or low fixed cost (`DEPLOYMENT_PROFILE=budget`), while HA production remains one flag away (`DEPLOYMENT_PROFILE=ha`).
+- Google OAuth client secrets never appear in synthesized CloudFormation artifacts in production.

@@ -43,8 +43,9 @@ type Config struct {
 	MultipartPartSizeBytes  int64
 
 	// Asynchronous thumbnail pipeline (SQS)
-	SQSThumbnailQueueURL    string
-	ThumbnailMaxSourceBytes int64
+	SQSThumbnailQueueURL          string
+	ThumbnailMaxSourceBytes       int64
+	EnableEmbeddedThumbnailWorker bool
 
 	// Outbound email notifications (Amazon SES or SMTP + optional SQS queue)
 	SQSEmailQueueURL string
@@ -162,6 +163,7 @@ func Load() Config {
 		multipartPartSize = 5 * 1024 * 1024
 	}
 	thumbnailMaxSourceBytes := getEnvInt64("DRIVE_THUMBNAIL_MAX_SOURCE_BYTES", 25*1024*1024) // 25 MB
+	enableEmbeddedThumbnailWorker := getEnvBoolDefault("ENABLE_EMBEDDED_THUMBNAIL_WORKER", true)
 
 	return Config{
 		Port:                    port,
@@ -195,8 +197,9 @@ func Load() Config {
 		DefaultQuotaBytes:       defaultQuotaBytes,
 		MultipartThresholdBytes: multipartThreshold,
 		MultipartPartSizeBytes:  multipartPartSize,
-		SQSThumbnailQueueURL:    sqsQueueURL,
-		ThumbnailMaxSourceBytes: thumbnailMaxSourceBytes,
+		SQSThumbnailQueueURL:          sqsQueueURL,
+		ThumbnailMaxSourceBytes:       thumbnailMaxSourceBytes,
+		EnableEmbeddedThumbnailWorker: enableEmbeddedThumbnailWorker,
 		SQSEmailQueueURL:        sqsEmailQueueURL,
 		SESFromEmail:            strings.TrimSpace(os.Getenv("SES_FROM_EMAIL")),
 		SESEndpoint:             sesEndpoint,
@@ -280,6 +283,21 @@ func getEnvInt64(key string, fallback int64) int64 {
 		return fallback
 	}
 	return val
+}
+
+func getEnvBoolDefault(key string, fallback bool) bool {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes", "on":
+		return true
+	case "false", "0", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func stripTrailingSlash(s string) string {
