@@ -111,9 +111,20 @@ func (s *Store) PutItem(ctx context.Context, it Item) error {
 	return s.db.PutItem(ctx, itemToAttrs(it), "")
 }
 
-// ActivateUpload atomically transitions a pending file upload to ACTIVE without
+// ActivateUpload atomically updates an active file's size/metadata without
 // clobbering thumbnail fields that the async SQS thumbnail worker may have written.
 func (s *Store) ActivateUpload(ctx context.Context, it Item, defaultThumbStatus string) error {
+	return s.activateUpload(ctx, it, defaultThumbStatus, false)
+}
+
+// ActivatePendingUpload atomically transitions a PENDING file upload to ACTIVE,
+// guaranteeing that concurrent completion requests for the same item only
+// activate and bill storage quota once.
+func (s *Store) ActivatePendingUpload(ctx context.Context, it Item, defaultThumbStatus string) error {
+	return s.activateUpload(ctx, it, defaultThumbStatus, true)
+}
+
+func (s *Store) activateUpload(ctx context.Context, it Item, defaultThumbStatus string, requirePending bool) error {
 	nameLower := strings.ToLower(it.Name)
 	expr := "SET #status = :status, #size = :size, updatedAt = :updatedAt, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk, GSI2PK = :gsi2pk, GSI2SK = :gsi2sk"
 	vals := map[string]awsclient.AttrValue{
@@ -131,13 +142,19 @@ func (s *Store) ActivateUpload(ctx context.Context, it Item, defaultThumbStatus 
 	}
 	expr += " REMOVE uploadId"
 
+	cond := "attribute_exists(PK)"
+	if requirePending {
+		cond = "attribute_exists(PK) AND #status = :pending"
+		vals[":pending"] = awsclient.S(StatusPending)
+	}
+
 	return s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
 		Key: map[string]awsclient.AttrValue{
 			"PK": awsclient.S(userPK(it.OwnerSub)),
 			"SK": awsclient.S(itemSK(it.ID)),
 		},
 		UpdateExpression:    expr,
-		ConditionExpression: "attribute_exists(PK)",
+		ConditionExpression: cond,
 		ExpressionAttributeNames: map[string]string{
 			"#status": "status",
 			"#size":   "size",
@@ -282,29 +299,144 @@ func (s *Store) GetQuota(ctx context.Context, userSub string, limitBytes, maxUpl
 	}, nil
 }
 
-func (s *Store) AdjustQuota(ctx context.Context, userSub string, deltaBytes, deltaFiles int64) error {
+// ConsumeQuota atomically increments a user's storage quota in DynamoDB via a
+// conditional UpdateItem so concurrent uploads can never exceed limitBytes.
+func (s *Store) ConsumeQuota(ctx context.Context, userSub string, deltaBytes, deltaFiles, limitBytes int64) error {
+	if deltaBytes < 0 || deltaFiles < 0 {
+		return fmt.Errorf("ConsumeQuota requires non-negative deltas")
+	}
 	if deltaBytes == 0 && deltaFiles == 0 {
 		return nil
 	}
-	current, err := s.GetQuota(ctx, userSub, 0, 0)
-	if err != nil {
-		return fmt.Errorf("reading current quota: %w", err)
-	}
-	nextBytes := current.UsedBytes + deltaBytes
-	if nextBytes < 0 {
-		nextBytes = 0
-	}
-	nextFiles := current.FileCount + deltaFiles
-	if nextFiles < 0 {
-		nextFiles = 0
+
+	key := map[string]awsclient.AttrValue{
+		"PK": awsclient.S(userPK(userSub)),
+		"SK": awsclient.S("QUOTA"),
 	}
 
-	return s.db.PutItem(ctx, map[string]awsclient.AttrValue{
-		"PK":        awsclient.S(userPK(userSub)),
-		"SK":        awsclient.S("QUOTA"),
-		"usedBytes": awsclient.N(nextBytes),
-		"fileCount": awsclient.N(nextFiles),
-	}, "")
+	var addClauses []string
+	vals := make(map[string]awsclient.AttrValue, 3)
+	cond := ""
+
+	if deltaBytes > 0 {
+		if limitBytes < deltaBytes {
+			return ErrQuotaExceeded
+		}
+		addClauses = append(addClauses, "usedBytes :deltaBytes")
+		vals[":deltaBytes"] = awsclient.N(deltaBytes)
+		vals[":maxAllowed"] = awsclient.N(limitBytes - deltaBytes)
+		cond = "attribute_not_exists(usedBytes) OR usedBytes <= :maxAllowed"
+	}
+	if deltaFiles > 0 {
+		addClauses = append(addClauses, "fileCount :deltaFiles")
+		vals[":deltaFiles"] = awsclient.N(deltaFiles)
+	}
+
+	err := s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
+		Key:                       key,
+		UpdateExpression:          "ADD " + strings.Join(addClauses, ", "),
+		ConditionExpression:       cond,
+		ExpressionAttributeValues: vals,
+	})
+	if errors.Is(err, awsclient.ErrConditionalCheckFailed) {
+		return ErrQuotaExceeded
+	}
+	return err
+}
+
+// ReleaseQuota atomically decrements a user's storage quota in DynamoDB without
+// clobbering concurrent uploads, clamping counters at zero if historical drift exists.
+func (s *Store) ReleaseQuota(ctx context.Context, userSub string, freedBytes, freedFiles int64) error {
+	if freedBytes < 0 || freedFiles < 0 {
+		return fmt.Errorf("ReleaseQuota requires non-negative amounts")
+	}
+	if freedBytes == 0 && freedFiles == 0 {
+		return nil
+	}
+
+	key := map[string]awsclient.AttrValue{
+		"PK": awsclient.S(userPK(userSub)),
+		"SK": awsclient.S("QUOTA"),
+	}
+
+	var addClauses []string
+	conds := []string{"attribute_exists(PK)"}
+	vals := make(map[string]awsclient.AttrValue, 4)
+
+	if freedBytes > 0 {
+		addClauses = append(addClauses, "usedBytes :negBytes")
+		conds = append(conds, "usedBytes >= :freedBytes")
+		vals[":negBytes"] = awsclient.N(-freedBytes)
+		vals[":freedBytes"] = awsclient.N(freedBytes)
+	}
+	if freedFiles > 0 {
+		addClauses = append(addClauses, "fileCount :negFiles")
+		conds = append(conds, "fileCount >= :freedFiles")
+		vals[":negFiles"] = awsclient.N(-freedFiles)
+		vals[":freedFiles"] = awsclient.N(freedFiles)
+	}
+
+	err := s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
+		Key:                       key,
+		UpdateExpression:          "ADD " + strings.Join(addClauses, ", "),
+		ConditionExpression:       strings.Join(conds, " AND "),
+		ExpressionAttributeValues: vals,
+	})
+	if err == nil || !errors.Is(err, awsclient.ErrConditionalCheckFailed) {
+		return err
+	}
+
+	if freedBytes > 0 {
+		if err := s.decrementQuotaAttrOrClampZero(ctx, key, "usedBytes", freedBytes); err != nil {
+			return err
+		}
+	}
+	if freedFiles > 0 {
+		if err := s.decrementQuotaAttrOrClampZero(ctx, key, "fileCount", freedFiles); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) decrementQuotaAttrOrClampZero(ctx context.Context, key map[string]awsclient.AttrValue, attr string, amount int64) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		err := s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
+			Key:                 key,
+			UpdateExpression:    fmt.Sprintf("ADD %s :neg", attr),
+			ConditionExpression: fmt.Sprintf("attribute_exists(PK) AND %s >= :amt", attr),
+			ExpressionAttributeValues: map[string]awsclient.AttrValue{
+				":neg": awsclient.N(-amount),
+				":amt": awsclient.N(amount),
+			},
+		})
+		if err == nil || !errors.Is(err, awsclient.ErrConditionalCheckFailed) {
+			return err
+		}
+
+		err = s.db.UpdateItem(ctx, awsclient.UpdateItemInput{
+			Key:                 key,
+			UpdateExpression:    fmt.Sprintf("SET %s = :zero", attr),
+			ConditionExpression: fmt.Sprintf("attribute_exists(PK) AND (attribute_not_exists(%s) OR %s < :amt)", attr, attr),
+			ExpressionAttributeValues: map[string]awsclient.AttrValue{
+				":zero": awsclient.N(0),
+				":amt":  awsclient.N(amount),
+			},
+		})
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, awsclient.ErrConditionalCheckFailed) {
+			return err
+		}
+
+		if _, exists, getErr := s.db.GetItem(ctx, key); getErr != nil {
+			return getErr
+		} else if !exists {
+			return nil
+		}
+	}
+	return nil
 }
 
 func sharePK(token string) string {

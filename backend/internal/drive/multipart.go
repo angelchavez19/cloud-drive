@@ -204,16 +204,6 @@ func (s *Service) CompleteMultipartUpload(ctx context.Context, userSub, itemID s
 		return Item{}, ErrFileTooLarge
 	}
 
-	quota, err := s.GetQuota(ctx, userSub)
-	if err != nil {
-		return Item{}, err
-	}
-	if quota.UsedBytes+actualSize > quota.LimitBytes {
-		_ = s.s3.DeleteObject(ctx, item.S3Key)
-		_ = s.store.DeleteItem(ctx, userSub, itemID)
-		return Item{}, ErrQuotaExceeded
-	}
-
 	item.Size = actualSize
 	item.Status = StatusActive
 	item.UploadID = ""
@@ -222,10 +212,24 @@ func (s *Service) CompleteMultipartUpload(ctx context.Context, userSub, itemID s
 		item.ThumbnailStatus = defaultThumbStatus
 	}
 	item.UpdatedAt = s.nowFunc().UTC().Format(time.RFC3339Nano)
-	if err := s.store.ActivateUpload(ctx, item, defaultThumbStatus); err != nil {
+	if err := s.store.ActivatePendingUpload(ctx, item, defaultThumbStatus); err != nil {
+		if errors.Is(err, awsclient.ErrConditionalCheckFailed) {
+			latest, exists, getErr := s.store.GetItem(ctx, userSub, itemID)
+			if getErr != nil {
+				return Item{}, getErr
+			}
+			if exists && latest.Status == StatusActive {
+				return latest, nil
+			}
+			return Item{}, ErrInvalidInput
+		}
 		return Item{}, err
 	}
-	if err := s.store.AdjustQuota(ctx, userSub, actualSize, 1); err != nil {
+	if err := s.store.ConsumeQuota(ctx, userSub, actualSize, 1, s.cfg.DefaultQuotaBytes); err != nil {
+		if errors.Is(err, ErrQuotaExceeded) {
+			_ = s.s3.DeleteAllObjectVersions(ctx, item.S3Key)
+			_ = s.store.DeleteItem(ctx, userSub, itemID)
+		}
 		return Item{}, err
 	}
 

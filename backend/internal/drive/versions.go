@@ -122,12 +122,8 @@ func (s *Service) CompleteFileVersionUpload(ctx context.Context, userSub, itemID
 	oldSize := item.Size
 	delta := actualSize - oldSize
 	if delta > 0 {
-		quota, err := s.GetQuota(ctx, userSub)
-		if err != nil {
+		if err := s.store.ConsumeQuota(ctx, userSub, delta, 0, s.cfg.DefaultQuotaBytes); err != nil {
 			return Item{}, err
-		}
-		if quota.UsedBytes+delta > quota.LimitBytes {
-			return Item{}, ErrQuotaExceeded
 		}
 	}
 
@@ -141,10 +137,13 @@ func (s *Service) CompleteFileVersionUpload(ctx context.Context, userSub, itemID
 
 	defaultThumb := s.initialThumbnailStatus(item.MimeType, item.Name, actualSize)
 	if err := s.store.ActivateUpload(ctx, item, defaultThumb); err != nil {
+		if delta > 0 {
+			_ = s.store.ReleaseQuota(ctx, userSub, delta, 0)
+		}
 		return Item{}, err
 	}
-	if delta != 0 {
-		if err := s.store.AdjustQuota(ctx, userSub, delta, 0); err != nil {
+	if delta < 0 {
+		if err := s.store.ReleaseQuota(ctx, userSub, -delta, 0); err != nil {
 			return Item{}, err
 		}
 	}
@@ -257,15 +256,23 @@ func (s *Service) RestoreFileVersion(ctx context.Context, userSub, itemID, versi
 		actualSize = meta.ContentLength
 	}
 	finalDelta := actualSize - item.Size
+	if finalDelta > 0 {
+		if err := s.store.ConsumeQuota(ctx, userSub, finalDelta, 0, s.cfg.DefaultQuotaBytes); err != nil {
+			return Item{}, err
+		}
+	}
 
 	item.Size = actualSize
 	item.UpdatedAt = s.nowFunc().UTC().Format(time.RFC3339Nano)
 	defaultThumb := s.initialThumbnailStatus(item.MimeType, item.Name, actualSize)
 	if err := s.store.ActivateUpload(ctx, item, defaultThumb); err != nil {
+		if finalDelta > 0 {
+			_ = s.store.ReleaseQuota(ctx, userSub, finalDelta, 0)
+		}
 		return Item{}, err
 	}
-	if finalDelta != 0 {
-		if err := s.store.AdjustQuota(ctx, userSub, finalDelta, 0); err != nil {
+	if finalDelta < 0 {
+		if err := s.store.ReleaseQuota(ctx, userSub, -finalDelta, 0); err != nil {
 			return Item{}, err
 		}
 	}
