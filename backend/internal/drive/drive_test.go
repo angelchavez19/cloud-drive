@@ -1326,15 +1326,15 @@ func (e *mockDriveEnv) handleDynamo(w http.ResponseWriter, r *http.Request, acti
 
 		k := awsclient.GetS(key, "PK") + "|" + awsclient.GetS(key, "SK")
 		item, exists := e.table[k]
+		if condExpr != "" && !evalMockDynamoCondition(condExpr, item, exists, names, vals) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"__type":  "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+				"message": "The conditional request failed",
+			})
+			return
+		}
 		if !exists {
-			if strings.Contains(condExpr, "attribute_exists(PK)") {
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"__type":  "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
-					"message": "The conditional request failed",
-				})
-				return
-			}
 			item = make(map[string]awsclient.AttrValue)
 			for attrK, attrV := range key {
 				item[attrK] = attrV
@@ -1342,7 +1342,25 @@ func (e *mockDriveEnv) handleDynamo(w http.ResponseWriter, r *http.Request, acti
 			e.table[k] = item
 		}
 
-		// Handle SET and REMOVE clauses for mock unit tests
+		// Handle ADD, SET, and REMOVE clauses for mock unit tests
+		if strings.HasPrefix(updateExpr, "ADD ") {
+			for _, clause := range strings.Split(strings.TrimPrefix(updateExpr, "ADD "), ",") {
+				fields := strings.Fields(strings.TrimSpace(clause))
+				if len(fields) != 2 {
+					continue
+				}
+				attrName := fields[0]
+				if mapped, found := names[attrName]; found {
+					attrName = mapped
+				}
+				delta := awsclient.GetN(vals, fields[1])
+				curr := awsclient.GetN(item, attrName)
+				item[attrName] = awsclient.N(curr + delta)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+			return
+		}
+
 		setPart := updateExpr
 		removePart := ""
 		if idx := strings.Index(updateExpr, " REMOVE "); idx >= 0 {
@@ -1424,6 +1442,144 @@ func (e *mockDriveEnv) handleDynamo(w http.ResponseWriter, r *http.Request, acti
 		})
 		_ = json.NewEncoder(w).Encode(map[string]any{"Items": matched})
 	}
+}
+
+// evalMockDynamoCondition evaluates the subset of DynamoDB ConditionExpression
+// syntax used by CloudDrive (parentheses, AND, OR, attribute_exists,
+// attribute_not_exists, =, <=, >=, <) under the mock table mutex.
+func evalMockDynamoCondition(
+	expr string,
+	item map[string]awsclient.AttrValue,
+	exists bool,
+	names map[string]string,
+	vals map[string]awsclient.AttrValue,
+) bool {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return true
+	}
+
+	// Strip matching outer parentheses.
+	for strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")") {
+		depth := 0
+		wrapsAll := true
+		for i, ch := range expr {
+			switch ch {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(expr)-1 {
+					wrapsAll = false
+				}
+			}
+		}
+		if !wrapsAll {
+			break
+		}
+		expr = strings.TrimSpace(expr[1 : len(expr)-1])
+	}
+
+	// Lowest precedence: top-level OR
+	if parts := splitTopLevelKeyword(expr, " OR "); len(parts) > 1 {
+		for _, p := range parts {
+			if evalMockDynamoCondition(p, item, exists, names, vals) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Next precedence: top-level AND
+	if parts := splitTopLevelKeyword(expr, " AND "); len(parts) > 1 {
+		for _, p := range parts {
+			if !evalMockDynamoCondition(p, item, exists, names, vals) {
+				return false
+			}
+		}
+		return true
+	}
+
+	resolveName := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if mapped, ok := names[raw]; ok {
+			return mapped
+		}
+		return raw
+	}
+
+	if strings.HasPrefix(expr, "attribute_exists(") && strings.HasSuffix(expr, ")") {
+		attr := resolveName(expr[len("attribute_exists(") : len(expr)-1])
+		if !exists {
+			return false
+		}
+		_, ok := item[attr]
+		return ok
+	}
+	if strings.HasPrefix(expr, "attribute_not_exists(") && strings.HasSuffix(expr, ")") {
+		attr := resolveName(expr[len("attribute_not_exists(") : len(expr)-1])
+		if !exists {
+			return true
+		}
+		_, ok := item[attr]
+		return !ok
+	}
+
+	for _, op := range []string{" <= ", " >= ", " < ", " = "} {
+		if lhs, rhs, ok := strings.Cut(expr, op); ok {
+			if !exists {
+				return false
+			}
+			attr := resolveName(lhs)
+			attrVal, present := item[attr]
+			if !present {
+				return false
+			}
+			valKey := strings.TrimSpace(rhs)
+			targetVal, okVal := vals[valKey]
+			if !okVal {
+				return false
+			}
+			switch op {
+			case " = ":
+				if attrVal.S != nil && targetVal.S != nil {
+					return *attrVal.S == *targetVal.S
+				}
+				return awsclient.GetN(item, attr) == awsclient.GetN(vals, valKey)
+			case " <= ":
+				return awsclient.GetN(item, attr) <= awsclient.GetN(vals, valKey)
+			case " >= ":
+				return awsclient.GetN(item, attr) >= awsclient.GetN(vals, valKey)
+			case " < ":
+				return awsclient.GetN(item, attr) < awsclient.GetN(vals, valKey)
+			}
+		}
+	}
+	return true
+}
+
+func splitTopLevelKeyword(expr, kw string) []string {
+	var parts []string
+	depth := 0
+	last := 0
+	for i := 0; i < len(expr); i++ {
+		switch expr[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth == 0 && strings.HasPrefix(expr[i:], kw) {
+			parts = append(parts, expr[last:i])
+			i += len(kw) - 1
+			last = i + 1
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	parts = append(parts, expr[last:])
+	return parts
 }
 
 var _ = context.Background

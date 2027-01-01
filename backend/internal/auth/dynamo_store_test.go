@@ -125,6 +125,144 @@ func TestDynamoRateLimiterSharedAcrossReplicasAndResetsPerWindow(t *testing.T) {
 	}
 }
 
+func TestDynamoPasswordSetupStoreConcurrentExpirationBeforeTTLCleanup(t *testing.T) {
+	mock := newMockAuthDynamo(t)
+	defer mock.Close()
+
+	baseTime := time.Date(2026, 12, 20, 21, 0, 0, 0, time.UTC)
+	issuer := NewDynamoPasswordSetupStore(mock.client, nil)
+	issuer.nowFunc = func() time.Time { return baseTime }
+
+	// 1. Token past expiresAt MUST be rejected under concurrent Consume even while
+	// the item still sits in DynamoDB waiting for eventual background TTL deletion.
+	expiredToken, expiresAt, err := issuer.Issue(context.Background(), PasswordSetupChallenge{
+		Sub:   "oauth-sub-exp",
+		Email: "expired@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Issue expired test token failed: %v", err)
+	}
+	if mock.itemCount() != 1 {
+		t.Fatalf("expected token item to exist in DynamoDB before TTL GC, got %d items", mock.itemCount())
+	}
+
+	const workers = 10
+	startExpired := make(chan struct{})
+	var expiredSuccesses atomic.Int32
+	var wgExpired sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		replica := NewDynamoPasswordSetupStore(mock.client, nil)
+		replica.nowFunc = func() time.Time { return expiresAt.Add(time.Second) }
+		wgExpired.Add(1)
+		go func(s *DynamoPasswordSetupStore) {
+			defer wgExpired.Done()
+			<-startExpired
+			if _, ok := s.Consume(context.Background(), expiredToken, "oauth-sub-exp", "expired@example.com"); ok {
+				expiredSuccesses.Add(1)
+			}
+		}(replica)
+	}
+	close(startExpired)
+	wgExpired.Wait()
+
+	if got := expiredSuccesses.Load(); got != 0 {
+		t.Fatalf("expected 0 successful consumes after expiresAt before TTL cleanup, got %d", got)
+	}
+
+	// 2. Concurrent Consume across the exact expiry boundary: expired callers must
+	// NEVER succeed, and at most ONE non-expired caller may win the atomic DeleteItem.
+	boundaryToken, boundaryExp, err := issuer.Issue(context.Background(), PasswordSetupChallenge{
+		Sub:   "oauth-sub-boundary",
+		Email: "boundary@example.com",
+	})
+	if err != nil {
+		t.Fatalf("Issue boundary test token failed: %v", err)
+	}
+
+	startBoundary := make(chan struct{})
+	var validWins, expiredWins atomic.Int32
+	var wgBoundary sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		isExpiredCaller := i%2 == 0
+		replica := NewDynamoPasswordSetupStore(mock.client, nil)
+		if isExpiredCaller {
+			replica.nowFunc = func() time.Time { return boundaryExp.Add(time.Second) }
+		} else {
+			replica.nowFunc = func() time.Time { return boundaryExp }
+		}
+		wgBoundary.Add(1)
+		go func(s *DynamoPasswordSetupStore, expired bool) {
+			defer wgBoundary.Done()
+			<-startBoundary
+			if _, ok := s.Consume(context.Background(), boundaryToken, "oauth-sub-boundary", "boundary@example.com"); ok {
+				if expired {
+					expiredWins.Add(1)
+				} else {
+					validWins.Add(1)
+				}
+			}
+		}(replica, isExpiredCaller)
+	}
+	close(startBoundary)
+	wgBoundary.Wait()
+
+	if got := expiredWins.Load(); got != 0 {
+		t.Fatalf("expected 0 wins from expired replicas at boundary, got %d", got)
+	}
+	if got := validWins.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 win from valid replicas at boundary, got %d", got)
+	}
+}
+
+func TestDynamoRateLimiterConcurrentBurstAndWindowRolloverBeforeTTLCleanup(t *testing.T) {
+	mock := newMockAuthDynamo(t)
+	defer mock.Close()
+
+	windowStart := time.Date(2026, 12, 20, 21, 0, 10, 0, time.UTC)
+	replicaA := NewDynamoRateLimiter(mock.client, 5, time.Minute, nil)
+	replicaB := NewDynamoRateLimiter(mock.client, 5, time.Minute, nil)
+	replicaA.nowFunc = func() time.Time { return windowStart }
+	replicaB.nowFunc = func() time.Time { return windowStart }
+
+	runBurst := func(limiters ...*DynamoRateLimiter) int32 {
+		start := make(chan struct{})
+		var allowed atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 20; i++ {
+			rl := limiters[i%len(limiters)]
+			wg.Add(1)
+			go func(limiter *DynamoRateLimiter) {
+				defer wg.Done()
+				<-start
+				if limiter.Allow(context.Background(), "login:198.51.100.7") {
+					allowed.Add(1)
+				}
+			}(rl)
+		}
+		close(start)
+		wg.Wait()
+		return allowed.Load()
+	}
+
+	// Window 1: 20 concurrent requests across 2 replicas -> strictly 5 allowed.
+	if got := runBurst(replicaA, replicaB); got != 5 {
+		t.Fatalf("expected strictly 5 allowed requests under concurrent burst, got %d", got)
+	}
+
+	// Window 2: old bucket item is still in DynamoDB (TTL GC hasn't run yet),
+	// yet new window bucket allows strictly 5 concurrent requests cleanly.
+	nextWindow := windowStart.Add(time.Minute)
+	replicaA.nowFunc = func() time.Time { return nextWindow }
+	replicaB.nowFunc = func() time.Time { return nextWindow }
+
+	if got := runBurst(replicaA, replicaB); got != 5 {
+		t.Fatalf("expected strictly 5 allowed requests in next window before TTL GC, got %d", got)
+	}
+	if mock.itemCount() != 2 {
+		t.Fatalf("expected both old (un-GC'd) and new window buckets in DynamoDB, got %d", mock.itemCount())
+	}
+}
+
 // --- Minimal Mock DynamoDB supporting PutItem, GetItem, UpdateItem (ADD/condition), DeleteItem (conditional + ALL_OLD) ---
 
 type mockAuthDynamo struct {
@@ -162,6 +300,12 @@ func (m *mockAuthDynamo) containsRawString(needle string) bool {
 	defer m.mu.Unlock()
 	raw, _ := json.Marshal(m.table)
 	return strings.Contains(string(raw), needle)
+}
+
+func (m *mockAuthDynamo) itemCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.table)
 }
 
 func (m *mockAuthDynamo) serve(w http.ResponseWriter, r *http.Request) {
