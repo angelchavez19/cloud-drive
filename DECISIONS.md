@@ -24,6 +24,7 @@ Technical and architectural decisions for **CloudDrive**.
   - Store user objects in a private **Amazon S3** bucket (`BLOCK_ALL`, `S3_MANAGED` encryption, `enforceSSL`) isolated under `users/<userSub>/<itemId>/<sanitizedFilename>`.
   - Store file/folder metadata, user quotas, and public share links in a single **Amazon DynamoDB** table (`cloud-drive-items`) using `PK`/`SK`, `GSI1` (folder listing and per-file shares), and `GSI2` (recent files and trash).
   - Upload directly from the browser using a single presigned `PUT` for files `< 20 MB` and **S3 Multipart Upload** (`8 MB` parts, up to 3 concurrent parts, retries, and `AbortMultipartUpload` cancellation) for larger files up to `2 GB`. Always confirm authoritative file size via S3 `HeadObject` before activating an item or updating storage quota.
+  - Prevent quota TOCTOU races and duplicate-completion double-billing inside the same DynamoDB table: `ActivatePendingUpload` atomically transitions `PENDING -> ACTIVE` with `ConditionExpression: "attribute_exists(PK) AND #status = :pending"`, and `ConsumeQuota` atomically updates `USER#<sub>|QUOTA` via `UpdateItem` (`ADD usedBytes :deltaBytes, fileCount :deltaFiles` conditioned on `attribute_not_exists(usedBytes) OR usedBytes <= :maxAllowed`), deleting the S3 object and item on `ConditionalCheckFailedException`. Permanent deletes and smaller version updates release quota via atomic `ADD` decrements (with conditional zero-clamping fallback) so they never clobber concurrent uploads.
 - **Consequences**: Fast, low-memory Go backend that only handles metadata and SigV4 signing.
 
 ---
@@ -138,7 +139,7 @@ Reuse the existing `cloud-drive-items` DynamoDB table with **`timeToLiveAttribut
 1. **Step-up password setup tokens (`PWSETUP#<sha256(token)>`, `SK = META`)**:
    - Raw tokens are hashed with SHA-256 before storage so read access to DynamoDB cannot hijack an active token.
    - `Consume` executes an atomic conditional `DeleteItem` (`ReturnValues: "ALL_OLD"`, asserting `attribute_exists(PK) AND expiresAt >= :now AND #sub = :sub AND email = :email`), guaranteeing strict single-use semantics even under concurrent requests across multiple replicas.
-   - Application-level timestamp checks enforce exact 5-minute expiry; DynamoDB `ttl` garbage-collects abandoned tokens automatically.
+   - Because DynamoDB TTL background deletion is asynchronous/eventual, `ttl` is used strictly for garbage collection — exact 5-minute expiry is enforced atomically in the `ConditionExpression` (`expiresAt >= :now`), verified under concurrent expiration tests before TTL cleanup occurs.
 2. **Distributed fixed-window rate limiter (`RATELIMIT#<action>:<ip>`, `SK = W#<windowBucket>`)**:
    - `Allow` executes an atomic conditional `UpdateItem` (`ADD #count :one` conditioned on `attribute_not_exists(#count) OR #count < :limit`) with `ttl` set to window end + 60 seconds.
    - If DynamoDB is transiently unreachable, the limiter logs a warning and falls back to a local in-memory limiter so auth endpoints remain fail-safe.
